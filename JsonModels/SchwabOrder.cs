@@ -152,7 +152,9 @@ namespace NumbersGoUpBase.JsonModels
             {
                 var executionLeg = order.OrderActivityCollection?.FirstOrDefault()?.ExecutionLegs?.FirstOrDefault();
                 brokerOrder.AverageFillPrice = executionLeg?.Price ?? order.Price;
-                brokerOrder.FilledAt = DateTime.TryParse(order.CloseTime ?? executionLeg?.Time, out var filledAt) ? filledAt : null;
+                // Keep fill times in UTC so cooldown math against the UTC NextBuy/NextSell values doesn't depend on the machine's time zone.
+                brokerOrder.FilledAt = DateTime.TryParse(order.CloseTime ?? executionLeg?.Time, System.Globalization.CultureInfo.InvariantCulture,
+                                                         System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal, out var filledAt) ? filledAt : null;
                 brokerOrder.FilledQuantity = order.FilledQuantity ?? executionLeg?.Quantity ?? order.Quantity ?? orderLeg.Quantity;
                 brokerOrder.OrderStatus = OrderStatus.FILLED;
             }

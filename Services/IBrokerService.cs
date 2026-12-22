@@ -40,6 +40,9 @@ namespace NumbersGoUp.Services
 
         Task<Financials> GetFinancials(string symbol);
 
+        /// <summary>Option contracts expiring between <paramref name="from"/> and <paramref name="to"/>, <paramref name="strikeCount"/> strikes around the stock price. Null when the symbol has no options then.</summary>
+        Task<NumbersGoUpBase.JsonModels.OptionChain> GetOptionChain(string symbol, DateTime from, DateTime to, int strikeCount);
+
         Task<IEnumerable<MarketDay>> GetMarketDays(int year, int? month = null);
         Task<(Dictionary<string, List<AccountHistoryEvent>> trades, double dividends)> GetAccountHistory();
     }

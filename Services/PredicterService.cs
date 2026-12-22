@@ -28,7 +28,52 @@ namespace NumbersGoUp.Services
             _brokerService = brokerService;
             _contextFactory = contextFactory;
         }
-        public async Task<Prediction> Predict(Ticker ticker)
+        internal TimeProvider Clock { get; set; } = TimeProvider.System;
+        /// <summary>
+        /// Today's market bullishness and bullish run length (<see cref="MarketTrend"/>), from the last 400 days of daily closes;
+        /// null when there aren't enough days with <see cref="MarketTrend.MIN_TICKERS_PER_DAY"/> tickers or the latest is over a week old.
+        /// Virtual so RebalancerService can be tested with a fixed market.
+        /// </summary>
+        public virtual async Task<(double Bullish, int Streak)?> GetMarketTrend() =>
+            await LoadMarketTrend(400) is (double[] bullish, int[] streak) ? (bullish[^1], streak[^1]) : null;
+        /// <summary>
+        /// The market bullishness of the last marketDays days up to today, oldest first (fewer if there isn't that much history);
+        /// null when <see cref="GetMarketTrend"/> is.
+        /// </summary>
+        public virtual async Task<double[]> GetMarketBullishHistory(int marketDays)
+        {
+            // Calendar days for the days asked for plus the slow average's warm-up, with room for holidays.
+            var calendarDays = Math.Max(400, (int)((marketDays + MarketTrend.SLOW_DAYS) * 1.5) + 14);
+            if (await LoadMarketTrend(calendarDays) is not (double[] bullish, int[])) { return null; }
+            return bullish.Skip(MarketTrend.SLOW_DAYS - 1).TakeLast(marketDays).ToArray();
+        }
+        private async Task<(double[] Bullish, int[] Streak)?> LoadMarketTrend(int calendarDays)
+        {
+            var since = Clock.GetUtcNow().AddDays(-calendarDays).ToUnixTimeMilliseconds();
+            List<(string Symbol, long Millis, double Close)> rows;
+            using (var stocksContext = _contextFactory.CreateDbContext())
+            {
+                rows = (await stocksContext.HistoryBars.Where(b => b.BarDayMilliseconds > since)
+                                                     .Select(b => new { b.Symbol, b.BarDayMilliseconds, b.ClosePrice })
+                                                     .ToListAsync(_appCancellation.Token))
+                       .Select(b => (b.Symbol, b.BarDayMilliseconds, b.ClosePrice)).ToList();
+            }
+            var trend = MarketTrend.Compute(rows.GroupBy(r => r.Symbol).Select(g => g.Select(r => (r.Millis, r.Close))));
+            var last = trend.Days.Length - 1;
+            if (last < MarketTrend.SLOW_DAYS - 1)
+            {
+                _logger.LogWarning($"Market trend needs {MarketTrend.SLOW_DAYS} days of history; found {trend.Days.Length}");
+                return null;
+            }
+            if (Clock.GetUtcNow().ToUnixTimeMilliseconds() - trend.Days[last] > 7L * 24 * 60 * 60 * 1000)
+            {
+                _logger.LogWarning($"Market trend is out of date: latest day {DateTimeOffset.FromUnixTimeMilliseconds(trend.Days[last]):yyyy-MM-dd}");
+                return null;
+            }
+            return (trend.Bullish, trend.Streak);
+        }
+        // Virtual so RebalancerService can be tested with fixed predictions.
+        public virtual async Task<Prediction> Predict(Ticker ticker)
         {
             var symbol = ticker.Symbol;
             BarMetric[] barMetrics;
@@ -36,10 +81,8 @@ namespace NumbersGoUp.Services
             {
                 if (!IsValidTicker(ticker))
                 {
-                    if (DateTime.Now.DayOfWeek != TickerService.RUN_LOAD)
-                    {
-                        _logger.LogWarning($"Ticker {ticker.Symbol} has invalid metric averages");
-                    }
+                    // Averages are recalculated every run, so this means too little history (e.g. a newly added ticker).
+                    _logger.LogWarning($"Ticker {ticker.Symbol} has invalid metric averages");
                     return null;
                 }
                 using (var stocksContext = _contextFactory.CreateDbContext())

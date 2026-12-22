@@ -24,6 +24,9 @@ namespace NumbersGoUp.Services
         private readonly bool _disableSells;
         private Account _account;
 
+        /// <summary>Source of the current time. System clock in production; tests substitute a fixed one.</summary>
+        internal TimeProvider Clock { get; set; } = TimeProvider.System;
+
         public TraderService(IConfiguration configuration, IAppCancellation appCancellation, IHostEnvironment environment, ILogger<TraderService> logger, 
                              IBrokerService brokerService, RebalancerService rebalancerService, DataService dataService, IStocksContextFactory contextFactory)
         {
@@ -44,7 +47,7 @@ namespace NumbersGoUp.Services
             try
             {
                 var marketOpen = await _brokerService.GetMarketOpen();
-                if (DateTime.Now.CompareTo(marketOpen.AddHours(-4)) > 0)
+                if (Clock.GetLocalNow().DateTime.CompareTo(marketOpen.AddHours(-4)) > 0)
                 {
                     _account = await _brokerService.GetAccount();
                     if (_account.Balance.LastEquity == 0)
@@ -119,6 +122,8 @@ namespace NumbersGoUp.Services
                 {
                     daysToNextSell = Math.Max((int)Math.Ceiling(lastSellOrder.NextSell.Value.Subtract(brokerOrder.FilledAt.Value).TotalDays), daysToNextSell);
                 }
+                // Cash reserve trims don't start cooldowns: no NextBuy/NextSell, so the previous ones still apply.
+                var reserveTrim = order.Side == OrderSide.Sell && order.Multiplier == CashReserve.TRIM_ORDER_MULTIPLIER;
                 var historyOrder = new DbOrderHistory
                 {
                     Symbol = brokerOrder.Symbol,
@@ -127,9 +132,10 @@ namespace NumbersGoUp.Services
                     FillQty = brokerOrder.FilledQuantity,
                     TimeLocal = brokerOrder.FilledAt.Value.ToUniversalTime(),
                     TimeLocalMilliseconds = new DateTimeOffset(brokerOrder.FilledAt.Value).ToUnixTimeMilliseconds(),
-                    NextBuy = brokerOrder.FilledAt.Value.AddDays(daysToNextBuy).ToUniversalTime(),
-                    NextSell = brokerOrder.FilledAt.Value.AddDays(daysToNextSell).ToUniversalTime(),
-                    ProfitLossPerc = order.AvgEntryPrice > 0 ? ((brokerOrder.AverageFillPrice.Value / order.AvgEntryPrice) - 1) : brokerOrder.AverageFillPrice.Value,
+                    NextBuy = reserveTrim ? null : brokerOrder.FilledAt.Value.AddDays(daysToNextBuy).ToUniversalTime(),
+                    NextSell = reserveTrim ? null : brokerOrder.FilledAt.Value.AddDays(daysToNextSell).ToUniversalTime(),
+                    // Fill price relative to the position's average entry. A first buy has no entry price, so no gain or loss.
+                    ProfitLossPerc = order.AvgEntryPrice > 0 ? ((brokerOrder.AverageFillPrice.Value / order.AvgEntryPrice) - 1) : 0,
                     Account = order.Account,
                     BrokerOrderId = order.BrokerOrderId
                 };
@@ -145,13 +151,24 @@ namespace NumbersGoUp.Services
             using (var stocksContext = _contextFactory.CreateDbContext())
             {
                 orders = await stocksContext.Orders.Where(o => o.TimeLocalMilliseconds > lastMarketDayMillis && o.Account == _account.AccountId).Include(o => o.Ticker).ToArrayAsync(_appCancellation.Token);
+                // A second run on the same day would otherwise record the same fills again.
+                var brokerOrderIds = orders.Select(o => o.BrokerOrderId).Where(id => id != null).ToArray();
+                var recorded = (await stocksContext.OrderHistories
+                    .Where(h => h.Account == _account.AccountId && brokerOrderIds.Contains(h.BrokerOrderId))
+                    .Select(h => h.BrokerOrderId)
+                    .ToListAsync(_appCancellation.Token)).ToHashSet();
+                if (recorded.Count > 0)
+                {
+                    _logger.LogInformation($"Skipping {recorded.Count} order(s) already recorded in order history");
+                    orders = orders.Where(o => !recorded.Contains(o.BrokerOrderId)).ToArray();
+                }
             }
             var brokerOrders = await Task.WhenAll(orders.Select<DbOrder, Task<(DbOrder dbOrder, BrokerOrder brokerOrder)>>(async o => (o, await _brokerService.GetOrder(o.BrokerOrderId))));
             return brokerOrders.Where(o => o.brokerOrder != null && o.brokerOrder.AverageFillPrice.HasValue && o.brokerOrder.FilledAt.HasValue);
         }
         private async Task CleanUp()
         {
-            var now = DateTimeOffset.Now;
+            var now = Clock.GetLocalNow();
             if (now.DayOfWeek == DayOfWeek.Wednesday)
             {
                 var cutoff = now.AddYears(-1).ToUnixTimeMilliseconds();
@@ -174,7 +191,7 @@ namespace NumbersGoUp.Services
         }
         private async Task ExecuteOrders(IEnumerable<StockRebalancer> rebalancers)
         {
-            var now = DateTime.Now;
+            var now = Clock.GetLocalNow().DateTime;
             var dayStart = new DateTimeOffset(now.Year, now.Month, now.Day, 0, 0, 0, TimeSpan.Zero).ToUnixTimeMilliseconds();
             List<DbOrder> currentOrders;
             using (var stocksContext = _contextFactory.CreateDbContext())
@@ -183,7 +200,8 @@ namespace NumbersGoUp.Services
             }
             var remainingOrders = await _brokerService.GetOpenOrders();
             rebalancers = rebalancers.Where(r => !currentOrders.Any(o => o.Symbol == r.Symbol)).Where(r => !remainingOrders.Any(o => o.Symbol == r.Symbol));
-            var remainingBuyAmount = _account.Balance.TradableCash - _rebalancerService.CashMinimum;
+            // The cash reserve (when on) is kept like the cash minimum: buys only spend the cash above both.
+            var remainingBuyAmount = _account.Balance.TradableCash - Math.Max(_rebalancerService.CashMinimum, _rebalancerService.CashReserveTarget);
             var maxDailyBuy = _account.Balance.TradeableEquity * 0.02;
             if (maxDailyBuy < remainingBuyAmount)
             {
@@ -220,12 +238,14 @@ namespace NumbersGoUp.Services
                 _logger.LogInformation("Sells disabled.");
                 return; 
             }
-            var now = DateTime.UtcNow;
+            var now = Clock.GetUtcNow().UtcDateTime;
             var equity = _account.Balance.TradeableEquity;
             foreach (var rebalancer in rebalancers)
             {
-                using (var stocksContext = _contextFactory.CreateDbContext())
+                // Cash reserve trims are small daily sells, so they skip the sell cooldown.
+                if (!rebalancer.IsReserveTrim)
                 {
+                    using var stocksContext = _contextFactory.CreateDbContext();
                     var lastSellOrder = await stocksContext.OrderHistories.Where(o => o.Account == _account.AccountId && o.Symbol == rebalancer.Symbol && o.NextSell != null).OrderByDescending(o => o.TimeLocalMilliseconds).Take(1).FirstOrDefaultAsync(_appCancellation.Token);
                     if (lastSellOrder != null && lastSellOrder.NextSell.Value.Date.CompareTo(now) > 0) continue;
                 }
@@ -244,7 +264,7 @@ namespace NumbersGoUp.Services
                 }
                 var sellAmt = Math.Abs(rebalancer.Diff);
                 var currentQty = position.Quantity;
-                var qty = sellAmt == position.MarketValue ? currentQty : Math.Floor(sellAmt / targetPrice);
+                var qty = rebalancer.SellQty ?? (sellAmt == position.MarketValue ? currentQty : Math.Floor(sellAmt / targetPrice));
                 if (qty > currentQty)
                 {
                     qty = currentQty;
@@ -268,7 +288,7 @@ namespace NumbersGoUp.Services
                                 Symbol = rebalancer.Symbol,
                                 TargetPrice = targetPrice,
                                 Side = OrderSide.Sell,
-                                Multiplier = rebalancer.Prediction.SellMultiplier,
+                                Multiplier = rebalancer.IsReserveTrim ? CashReserve.TRIM_ORDER_MULTIPLIER : rebalancer.Prediction.SellMultiplier,
                                 Account = _account.AccountId,
                                 Qty = qty,
                                 AppliedAmt = qty * targetPrice,
@@ -296,7 +316,7 @@ namespace NumbersGoUp.Services
                 _logger.LogInformation("Buys disabled.");
                 return; 
             }
-            var now = DateTime.UtcNow;
+            var now = Clock.GetUtcNow().UtcDateTime;
             var equity = _account.Balance.TradeableEquity;
             var buys = new List<BuyState>();
             foreach(var rebalancer in rebalancers)

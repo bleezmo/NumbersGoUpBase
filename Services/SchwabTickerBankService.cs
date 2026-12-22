@@ -8,7 +8,6 @@ namespace NumbersGoUpBase.Services
 {
     public class SchwabTickerBankService : ITickerBankService
     {
-        public const DayOfWeek RUN_TICKERBANK = DayOfWeek.Tuesday;
 
         private readonly IAppCancellation _appCancellation;
         private readonly ILogger<SchwabTickerBankService> _logger;
@@ -33,10 +32,7 @@ namespace NumbersGoUpBase.Services
         }
         public async Task Load()
         {
-            if(!_runtimeSettings.ForceDataCollection && DateTime.Now.DayOfWeek != RUN_TICKERBANK)
-            {
-                return;
-            }
+            // Runs every day. (It used to run only on Tuesdays to keep Azure Functions runs short.)
             await _brokerService.Ready();
             _logger.LogInformation("Starting bank ticker imports and calculations");
             try

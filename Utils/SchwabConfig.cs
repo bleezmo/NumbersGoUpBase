@@ -19,6 +19,8 @@ namespace NumbersGoUpBase.Utils
         public const string MarketHoursEndpoint = "/marketdata/v1/markets/equity?date={0}";
         public const string TransactionHistoryTradeEndpoint = "/trader/v1/accounts/{0}/transactions?startDate={1}&endDate={2}&types=TRADE&types=DIVIDEND_OR_INTEREST";
         public const string FinancialsEndpoint = "/marketdata/v1/instruments?symbol={0}&projection=fundamental";
+        /// <summary>Calls and puts for expirations between fromDate and toDate, {1} strikes around the stock price.</summary>
+        public const string OptionChainEndpoint = "/marketdata/v1/chains?symbol={0}&contractType=ALL&strikeCount={1}&fromDate={2:yyyy-MM-dd}&toDate={3:yyyy-MM-dd}";
         public const string OrderEndpoint = "/trader/v1/accounts/{0}/orders";
     }
 
@@ -45,6 +47,39 @@ namespace NumbersGoUpBase.Utils
             Key = key;
             IV = iv;
             EncryptedText = encryptedText;
+        }
+    }
+    public static class RefreshTokenCrypto
+    {
+        /// <summary>Encrypts a refresh token the same way SchwabAuth does and returns it base64-encoded (the stored file/blob format).</summary>
+        public static string EncryptToBase64(string refreshToken, string keyIV)
+        {
+            var (key, iv) = ParseKeyIV(keyIV);
+            using var aes = Aes.Create();
+            aes.Key = key;
+            aes.IV = iv;
+            using var ms = new MemoryStream();
+            using (var cs = new CryptoStream(ms, aes.CreateEncryptor(aes.Key, aes.IV), CryptoStreamMode.Write))
+            using (var sw = new StreamWriter(cs))
+            {
+                sw.Write(refreshToken);
+            }
+            return Convert.ToBase64String(ms.ToArray());
+        }
+        /// <summary>Decrypts the stored base64 format.</summary>
+        public static string DecryptFromBase64(string encryptedBase64, string keyIV)
+        {
+            var (key, iv) = ParseKeyIV(keyIV);
+            return new DecryptProps(encryptedText: Convert.FromBase64String(encryptedBase64.Trim()), key: key, iv: iv).Decrypt();
+        }
+        private static (byte[] key, byte[] iv) ParseKeyIV(string keyIV)
+        {
+            var parts = keyIV?.Split(':');
+            if (parts == null || parts.Length != 2 || parts[0].Length == 0 || parts[1].Length == 0)
+            {
+                throw new ArgumentException("Key/IV must be '<base64 key>:<base64 iv>'");
+            }
+            return (Convert.FromBase64String(parts[0]), Convert.FromBase64String(parts[1]));
         }
     }
     public static class DecryptPropsExtension

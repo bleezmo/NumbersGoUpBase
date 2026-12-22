@@ -15,6 +15,10 @@ namespace NumbersGoUpBase.Services
         private readonly TickerService _tickerService;
         private readonly PredicterService _predicterService;
         private readonly double _encouragementMultiplier;
+        private readonly CashReserveSettings _cashReserve;
+        private readonly PositionCapSettings _positionCap;
+        /// <summary>Cash to keep for the reserve as of the last rebalance, in dollars; 0 when the reserve is off. The trader doesn't buy into it.</summary>
+        public double CashReserveTarget { get; protected set; }
 
         public RebalancerService(ILogger<PredicterService> logger, TickerService tickerService, IConfiguration configuration, 
                                  PredicterService predicterService)
@@ -25,11 +29,15 @@ namespace NumbersGoUpBase.Services
             CashMinimum = double.TryParse(configuration[EnvParamKeys.CASH_MIN], out var cashMinimum) ? cashMinimum : 0;
             MAX_TICKER_COUNT = int.TryParse(configuration[EnvParamKeys.MAX_TICKER_COUNT], out var maxTickerCount) ? maxTickerCount : 50;
             _encouragementMultiplier = Math.Min(Math.Max(double.TryParse(configuration[EnvParamKeys.ENCOURAGEMENT_MULTIPLIER], out var encouragementMultiplier) ? encouragementMultiplier : 0, -1), 1);
+            _cashReserve = CashReserveSettings.From(configuration);
+            _positionCap = PositionCapSettings.From(configuration);
         }
-        public async Task<IEnumerable<StockRebalancer>> Rebalance(IEnumerable<Position> positions, Balance balance)
+        // Virtual so TraderService can be tested with fixed rebalance decisions.
+        public virtual async Task<IEnumerable<StockRebalancer>> Rebalance(IEnumerable<Position> positions, Balance balance)
         {
             var equity = balance.TradeableEquity;
             var cash = balance.TradableCash;
+            CashReserveTarget = 0;
             if (equity < 1)
             {
                 _logger.LogError($"No equity available! Skipping rebalance.");
@@ -43,7 +51,9 @@ namespace NumbersGoUpBase.Services
                 }
                 else if (cash < 0)
                 {
-                    _predicterService.EncouragementMultiplier = Math.Min(_encouragementMultiplier, Math.Max(Math.Abs(cash) * 20 / equity, 0) - 1);
+                    // The deeper the overdraft, the stronger the push to sell: -1 once it reaches 5% of equity.
+                    // (Previously "... - 1", which treated a tiny overdraft as the worst case and a large one as normal.)
+                    _predicterService.EncouragementMultiplier = Math.Min(_encouragementMultiplier, -Math.Min(Math.Abs(cash) * 20 / equity, 1));
                 }
             }
             else
@@ -90,7 +100,7 @@ namespace NumbersGoUpBase.Services
                 {
                     _logger.LogError($"Position exists for {performanceTicker.Ticker.Symbol} but prediction returned null");
                 }
-                performanceTicker.FinalPerformance = PerformanceValue(performanceTicker) * MyUtils.AlmaNormalizedMultiplier(i, selectedTickers.Length, 0.8);
+                performanceTicker.FinalPerformance = PerformanceValue(performanceTicker) * MyUtils.AlmaNormalizedMultiplier(i, selectedTickers.Length, 0.4);
                 totalPerformance += performanceTicker.FinalPerformance;
             }
             var rebalancers = new List<StockRebalancer>();
@@ -163,26 +173,63 @@ namespace NumbersGoUpBase.Services
                     _logger.LogError($"Unable to rebalance {performanceTicker.Ticker.Symbol}. Position unavailable");
                 }
             }
-            if (cash < CashMinimum)
+            if (cash < CashMinimum) { rebalancers = LimitSells(rebalancers, CashMinimum - cash); }
+            if (_positionCap.Enabled)
             {
-                var sells = rebalancers.Where(r => r.Diff < 0).ToList();
-                if (sells.Count > 0)
+                rebalancers = PositionCap.Apply(rebalancers, selectedTickers, equity, _positionCap);
+                foreach (var t in selectedTickers.Where(t => t.Position?.MarketValue > equity * _positionCap.Max))
                 {
-                    var remaining = CashMinimum - cash;
-                    var newRebalancers = new List<StockRebalancer>();
-                    newRebalancers.AddRange(newRebalancers.Where(r => r.Diff > 0));
-                    foreach (var rebalancer in sells.OrderBy(SellValue))
+                    _logger.LogInformation($"Position cap: {t.Ticker.Symbol} is {t.Position.MarketValue / equity:P1} of equity, over the {_positionCap.Max:P0} cap");
+                }
+            }
+            var reserveShare = 0.0;
+            if (_cashReserve.Enabled)
+            {
+                var trend = await _predicterService.GetMarketTrend();
+                double rate = 0;
+                if (trend is (double bullish, int streak))
+                {
+                    reserveShare = CashReserve.TargetShare(bullish, _cashReserve);
+                    var fullShare = reserveShare;
+                    if (_cashReserve.DailyTargetRise > 0 && await _predicterService.GetMarketBullishHistory(CashReserve.TargetHistoryDays(_cashReserve)) is { Length: > 0 } history)
                     {
-                        if (remaining > 0)
-                        {
-                            newRebalancers.Add(rebalancer);
-                            remaining += rebalancer.Diff;
-                        }
+                        reserveShare = CashReserve.TargetShare(history, _cashReserve);
                     }
-                    return newRebalancers;
+                    rate = CashReserve.SellRate(streak, _cashReserve);
+                    _logger.LogInformation($"Cash reserve: market bullishness {bullish:0.00}, {streak} bullish days in a row, target {reserveShare:P1} of equity ({equity * reserveShare:C2}){(reserveShare < fullShare ? $" rising gradually to {fullShare:P1}" : "")}, cash {cash:C2}");
+                }
+                else
+                {
+                    // Without the market measure, keep the neutral reserve but don't trim for it.
+                    reserveShare = _cashReserve.Neutral;
+                    _logger.LogError($"Cash reserve: market bullishness unavailable; holding the neutral reserve {reserveShare:P1} ({equity * reserveShare:C2}) without trimming");
+                }
+                CashReserveTarget = equity * reserveShare;
+                if (reserveShare > 0)
+                {
+                    rebalancers = CashReserve.Apply(rebalancers, selectedTickers, equity, cash, CashReserveTarget, rate, _cashReserve);
+                    var trims = rebalancers.Where(r => r.IsReserveTrim).ToArray();
+                    if (trims.Length > 0) { _logger.LogInformation($"Cash reserve: trimming {trims.Sum(r => -r.Diff):C2} from {trims.Length} holdings"); }
                 }
             }
             return rebalancers;
+        }
+        /// <summary>
+        /// Under the cash minimum (or overdrawn) every target shrinks, to nothing at worst, so nearly every holding asks to be sold. Keep
+        /// only the sells needed to cover what's missing, lowest <see cref="SellValue"/> first, and make no buys.
+        /// </summary>
+        private static List<StockRebalancer> LimitSells(List<StockRebalancer> rebalancers, double missing)
+        {
+            var sells = rebalancers.Where(r => r.Diff < 0).OrderBy(SellValue).ToList();
+            if (sells.Count == 0) { return rebalancers; }
+            var result = new List<StockRebalancer>();
+            foreach (var sell in sells)
+            {
+                if (missing <= 0) { break; }
+                result.Add(sell);
+                missing += sell.Diff;
+            }
+            return result;
         }
 
         private static double SellValue(StockRebalancer rebalancer)
@@ -228,5 +275,9 @@ namespace NumbersGoUpBase.Services
         public double Diff { get; }
         public Prediction Prediction { get; }
         public Position Position { get; set; }
+        /// <summary>Shares to sell, when the sell was worked out in whole shares; otherwise the trader divides the diff by the price.</summary>
+        public double? SellQty { get; init; }
+        /// <summary>A trim to build the cash reserve (<see cref="CashReserve"/>): it skips the sell cooldown and doesn't start one.</summary>
+        public bool IsReserveTrim { get; init; }
     }
 }

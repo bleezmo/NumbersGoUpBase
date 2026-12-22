@@ -30,7 +30,15 @@ namespace NumbersGoUpBase.Services
         };
 
         private readonly ISchwabAccessTokenService _accessTokenService;
-        private readonly HttpClient _schwabClient;
+        // Schwab access tokens expire after 30 minutes; renew a little early so long runs don't start getting 401s.
+        private static readonly TimeSpan AccessTokenRenewAfter = TimeSpan.FromMinutes(25);
+
+        private readonly IHttpClientFactory _httpClientFactory;
+        private HttpClient _schwabClient;
+        private DateTime _accessTokenRenewAt = DateTime.MaxValue;
+        /// <summary>When the access token is next renewed (UTC). Settable so tests can force a renewal.</summary>
+        internal DateTime AccessTokenRenewAt { get => _accessTokenRenewAt; set => _accessTokenRenewAt = value; }
+        private readonly SemaphoreSlim _tokenSem = new SemaphoreSlim(1, 1);
         private readonly ILogger<SchwabService> _logger;
         private readonly IAppCancellation _appCancellation;
         private readonly RateLimiter _rateLimiter;
@@ -45,6 +53,7 @@ namespace NumbersGoUpBase.Services
         public SchwabService(ISchwabAccessTokenService accessTokenService, ILogger<SchwabService> logger, IAppCancellation appCancellation, RateLimiter rateLimiter, IHttpClientFactory httpClientFactory, IConfiguration configuration) 
         { 
             _accessTokenService = accessTokenService;
+            _httpClientFactory = httpClientFactory;
             _schwabClient = httpClientFactory.CreateClient();
             _logger = logger;
             _appCancellation = appCancellation;
@@ -62,17 +71,25 @@ namespace NumbersGoUpBase.Services
             _schwabClient.BaseAddress = new Uri(SchwabConfig.BaseUrl);
             _schwabClient.DefaultRequestHeaders.Add("Accept", "application/json");
             _schwabClient.DefaultRequestHeaders.Add("Authorization", $"Bearer {accessToken}");
+            if (accessToken != null) { _accessTokenRenewAt = DateTime.UtcNow.Add(AccessTokenRenewAfter); }
             await LoadMarketDays();
             if (_marketDay == null) { _logger.LogError("Unable to retrieve current market day"); }
             else { _logger.LogInformation($"Using current market day {_marketDay.Date.ToString("yyyy-MM-dd HH:mm:ss")}"); }
             if (_lastMarketDay == null) { _logger.LogError("Unable to retrieve previous market day"); }
             else { _logger.LogInformation($"Using previous market day {_lastMarketDay.Date.ToString("yyyy-MM-dd HH:mm:ss")}"); }
-            var accounts = await GetResponse<IEnumerable<SchwabAccount>>(SchwabConfig.AccountsEndpoint);
             var accountNumber = _configuration["SchwabAccountNumber"];
-            _accountHashValue = accounts.FirstOrDefault(a => accountNumber.Contains(a.AccountNumber))?.HashValue;
-            if (_accountHashValue == null) { 
+            if (string.IsNullOrWhiteSpace(accountNumber))
+            {
+                _logger.LogError("SchwabAccountNumber is not configured. Shutting down.");
+                await _appCancellation.Shutdown();
+                _appCancellation.Token.ThrowIfCancellationRequested();
+            }
+            var accounts = await GetResponse<IEnumerable<SchwabAccount>>(SchwabConfig.AccountsEndpoint);
+            _accountHashValue = accounts?.FirstOrDefault(a => a.AccountNumber != null && accountNumber.Contains(a.AccountNumber))?.HashValue;
+            if (_accountHashValue == null) {
                 _logger.LogError("Could not find account!");
                 await _appCancellation.Shutdown();
+                _appCancellation.Token.ThrowIfCancellationRequested();
             }
             var accountWrapper = await GetResponse<SchwabAccountWrapper>(string.Format(SchwabConfig.AccountDetailsEndpoint, _accountHashValue));
             _account = accountWrapper.SecuritiesAccount;
@@ -153,6 +170,38 @@ namespace NumbersGoUpBase.Services
                 }
             }
             await _startTask;
+            if (DateTime.UtcNow >= _accessTokenRenewAt)
+            {
+                await RenewAccessToken();
+            }
+        }
+        private async Task RenewAccessToken()
+        {
+            await _tokenSem.WaitAsync(_appCancellation.Token);
+            try
+            {
+                if (DateTime.UtcNow < _accessTokenRenewAt) { return; }
+                var accessToken = await _accessTokenService.GetAccessToken();
+                if (accessToken == null)
+                {
+                    // Keep using the current token (still valid for a few minutes) and try again shortly.
+                    _logger.LogError("Unable to renew Schwab access token");
+                    _accessTokenRenewAt = DateTime.UtcNow.AddMinutes(1);
+                    return;
+                }
+                // Swap in a new client instead of editing DefaultRequestHeaders, which isn't safe while requests are in flight.
+                var client = _httpClientFactory.CreateClient();
+                client.BaseAddress = new Uri(SchwabConfig.BaseUrl);
+                client.DefaultRequestHeaders.Add("Accept", "application/json");
+                client.DefaultRequestHeaders.Add("Authorization", $"Bearer {accessToken}");
+                _schwabClient = client;
+                _accessTokenRenewAt = DateTime.UtcNow.Add(AccessTokenRenewAfter);
+                _logger.LogInformation("Renewed Schwab access token");
+            }
+            finally
+            {
+                _tokenSem.Release();
+            }
         }
 
         public async Task<IEnumerable<HistoryBar>> GetBarHistoryDay(string symbol, DateTime from)
@@ -187,9 +236,18 @@ namespace NumbersGoUpBase.Services
             using var response = await _schwabClient.GetAsync(string.Format(SchwabConfig.QuoteEndpoint, symbol), _appCancellation.Token);
             response.EnsureSuccessStatusCode();
             var json = await response.Content.ReadAsStringAsync(_appCancellation.Token);
-            var node = JsonNode.Parse(json);
-            var quote = node[symbol]["quote"].Deserialize<SchwabQuote>(jsonSerializerOptions);
-            if (quote.IsInvalid()) { return null; }
+            var quote = ParseQuote(JsonNode.Parse(json), symbol);
+            if (quote == null) { _logger.LogWarning($"No usable quote returned for {symbol}"); }
+            return quote;
+        }
+        /// <summary>
+        /// Reads one symbol's quote from a quotes response. Returns null when Schwab left the symbol out (e.g. after a
+        /// symbol change or delisting) or the quote is incomplete (e.g. a halted stock), instead of throwing.
+        /// </summary>
+        private static Quote ParseQuote(JsonNode response, string symbol)
+        {
+            var quote = response?[symbol]?["quote"]?.Deserialize<SchwabQuote>(jsonSerializerOptions);
+            if (quote == null || quote.IsInvalid()) { return null; }
             return new Quote
             {
                 Price = quote.LastPrice.Value,
@@ -208,21 +266,11 @@ namespace NumbersGoUpBase.Services
             var json = await response.Content.ReadAsStringAsync(_appCancellation.Token);
             var node = JsonNode.Parse(json);
             var quotes = new List<Quote>();
-            for(var i = 0; i < symbols.Length; i++)
+            foreach (var symbol in symbols)
             {
-                var symbol = symbols[i];
-                var quote = node[symbol]["quote"].Deserialize<SchwabQuote>(jsonSerializerOptions);
-                if(!quote.IsInvalid())
-                {
-                    quotes.Add(new Quote
-                    {
-                        Price = quote.LastPrice.Value,
-                        Size = quote.LastSize,
-                        Symbol = symbol,
-                        TradeTimeMilliseconds = quote.TradeTime.Value,
-                        TradeTime = DateTimeOffset.FromUnixTimeMilliseconds(quote.TradeTime.Value).UtcDateTime
-                    });
-                }
+                var quote = ParseQuote(node, symbol);
+                if (quote != null) { quotes.Add(quote); }
+                else { _logger.LogWarning($"No usable quote returned for {symbol}"); }
             }
             return quotes;
         }
@@ -231,7 +279,7 @@ namespace NumbersGoUpBase.Services
         {
             await Ready();
             await _rateLimiter.LimitSchwabRate();
-            if(_account.Positions == null) { return  Enumerable.Empty<Position>(); }
+            if(_account.Positions == null || _account.Positions.Length == 0) { return  Enumerable.Empty<Position>(); }
             var isInvalid = _account.Positions.Any(p => p.IsInvalid());
             if (isInvalid)
             {
@@ -240,10 +288,11 @@ namespace NumbersGoUpBase.Services
                 return null;
             }
             var quotes = await GetLastTrades(_account.Positions.Select(position => position.Instrument.Symbol).ToArray());
-            return _account.Positions.Select(position => 
+            return _account.Positions.Select(position =>
             {
                 var costBasis = position.AveragePrice * position.LongQuantity;
-                var quote = quotes.First(q => q.Symbol == position.Instrument.Symbol);
+                // Without a quote, fall back to Schwab's market value; with neither, the rebalancer leaves the position alone.
+                var quote = quotes.FirstOrDefault(q => q.Symbol == position.Instrument.Symbol);
                 var marketValue = position.MarketValue.HasValue ? position.MarketValue.Value : (quote != null ? (quote.Price * position.LongQuantity) : null);
                 return new Position
                 {
@@ -257,7 +306,7 @@ namespace NumbersGoUpBase.Services
                     UnrealizedProfitLoss = marketValue.HasValue ? (marketValue - costBasis) : null,
                     UnrealizedProfitLossPercent = marketValue.HasValue ? ((marketValue - costBasis) / costBasis) : null,
                 };
-            });
+            }).ToArray();
         }
         public async Task<Account> GetAccount()
         {
@@ -404,6 +453,17 @@ namespace NumbersGoUpBase.Services
                 EBIT = i.Fundamental.EpsTTM * i.Fundamental.SharesOutstanding,
                 EPS = i.Fundamental.EpsTTM
             }).FirstOrDefault();
+        }
+
+        public async Task<OptionChain> GetOptionChain(string symbol, DateTime from, DateTime to, int strikeCount)
+        {
+            await Ready();
+            await _rateLimiter.LimitSchwabRate();
+            var path = string.Format(System.Globalization.CultureInfo.InvariantCulture, SchwabConfig.OptionChainEndpoint, Uri.EscapeDataString(symbol), strikeCount, from, to);
+            using var response = await _schwabClient.GetAsync(path, _appCancellation.Token);
+            response.EnsureSuccessStatusCode();
+            var json = await response.Content.ReadAsStringAsync(_appCancellation.Token);
+            return OptionChain.Parse(json, jsonSerializerOptions);
         }
 
         public async Task<IEnumerable<SchwabFundamental>> GetSchwabFinancials(string[] symbols)

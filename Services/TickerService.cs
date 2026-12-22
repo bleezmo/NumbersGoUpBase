@@ -10,8 +10,6 @@ namespace NumbersGoUp.Services
     {
         public const int PERFORMANCE_AVGS_LOOKBACK = 375;
 
-        public const DayOfWeek RUN_AVGS = DayOfWeek.Thursday;
-        public const DayOfWeek RUN_LOAD = DayOfWeek.Wednesday;
 
         private const double DEFAULT_PICK_WEIGHT = 0.1;
 
@@ -22,6 +20,9 @@ namespace NumbersGoUp.Services
         private readonly IRuntimeSettings _runtimeSettings;
         private readonly ITickerPickProcessor _tickerPickProcessor;
         private readonly double _pickWeight;
+
+        /// <summary>Source of the current time. System clock in production; tests substitute a fixed one.</summary>
+        internal TimeProvider Clock { get; set; } = TimeProvider.System;
 
         public TickerService(IStocksContextFactory contextFactory, IRuntimeSettings runtimeSettings, IAppCancellation appCancellation, 
                                 ILogger<TickerService> logger, IBrokerService brokerService, ITickerPickProcessor tickerPickProcessor, IConfiguration configuration)
@@ -75,8 +76,8 @@ namespace NumbersGoUp.Services
 
         public async Task ApplyAverages()
         {
-            var now = DateTimeOffset.UtcNow;
-            if (_runtimeSettings.ForceDataCollection || now.DayOfWeek == RUN_AVGS) //don't need to check every day
+            var now = Clock.GetUtcNow();
+            // Runs every day. (It used to run only on Thursdays to keep Azure Functions runs short.)
             {
                 using (var stocksContext = _contextFactory.CreateDbContext())
                 {
@@ -123,8 +124,8 @@ namespace NumbersGoUp.Services
         }
         public async Task Load()
         {
-            var now = DateTimeOffset.UtcNow;
-            if (_runtimeSettings.ForceDataCollection || now.DayOfWeek == RUN_LOAD) //don't need to check every day
+            var now = Clock.GetUtcNow();
+            // Runs every day. (It used to run only on Wednesdays to keep Azure Functions runs short.)
             {
                 _logger.LogInformation($"Running ticker performance check using PickWeight: {_pickWeight}");
                 await _brokerService.Ready();
@@ -169,7 +170,7 @@ namespace NumbersGoUp.Services
                         }
                         else if(ticker != null && bankTicker == null)
                         {
-                            ticker.PerformanceVector = Math.Max(_pickWeight * tickerPick.Score, ticker.PerformanceVector - 5);
+                            ticker.PerformanceVector = Math.Max(_pickWeight * tickerPick.Score, ticker.PerformanceVector - ScoreDecay(ticker, now));
                             ticker.LastCalculated = now.UtcDateTime;
                             ticker.LastCalculatedMillis = nowMillis;
                             ticker.LastCalculatedPerformance = now.UtcDateTime;
@@ -191,7 +192,7 @@ namespace NumbersGoUp.Services
                             var bankTicker = bankTickers.FirstOrDefault(t => t.Symbol == ticker.Symbol);
                             if(bankTicker == null && hasPosition)
                             {
-                                ticker.PerformanceVector = Math.Max(ticker.PerformanceVector - 5, 0);
+                                ticker.PerformanceVector = Math.Max(ticker.PerformanceVector - ScoreDecay(ticker, now), 0);
                                 ticker.LastCalculated = now.UtcDateTime;
                                 ticker.LastCalculatedMillis = nowMillis;
                                 ticker.LastCalculatedPerformance = now.UtcDateTime;
@@ -202,7 +203,7 @@ namespace NumbersGoUp.Services
                             {
                                 var pv = ticker.PerformanceVector;
                                 TickerCopy(ticker, bankTicker);
-                                ticker.PerformanceVector = Math.Max(pv - 5, 0);
+                                ticker.PerformanceVector = Math.Max(pv - ScoreDecay(ticker, now), 0);
                                 ticker.LastCalculated = now.UtcDateTime;
                                 ticker.LastCalculatedMillis = nowMillis;
                                 ticker.LastCalculatedPerformance = now.UtcDateTime;
@@ -239,6 +240,18 @@ namespace NumbersGoUp.Services
                     await stocksContext.SaveChangesAsync(_appCancellation.Token);
                 }
             }
+        }
+        /// <summary>Score lost per week by a ticker that is held but no longer picked, or picked but not in the bank.</summary>
+        public const double WEEKLY_SCORE_DECAY = 5;
+
+        /// <summary>
+        /// Decay in proportion to the time since the ticker's score was last updated, so the pace is 5 points a week
+        /// however often the refresh runs (it used to run once a week and subtract 5).
+        /// </summary>
+        internal static double ScoreDecay(Ticker ticker, DateTimeOffset now)
+        {
+            var last = ticker.LastCalculatedPerformance.HasValue ? DateTime.SpecifyKind(ticker.LastCalculatedPerformance.Value, DateTimeKind.Utc) : now.UtcDateTime.AddDays(-1);
+            return WEEKLY_SCORE_DECAY * Math.Max(now.UtcDateTime.Subtract(last).TotalDays, 0) / 7;
         }
         private static void TickerCopy(Ticker ticker, BankTicker bankTicker)
         {

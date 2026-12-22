@@ -27,6 +27,9 @@ namespace NumbersGoUp.Services
 
         public int LookbackYears { get; }
 
+        /// <summary>Source of the current time. System clock in production; tests substitute a fixed one.</summary>
+        internal TimeProvider Clock { get; set; } = TimeProvider.System;
+
         public DataService(IBrokerService brokerService, ILogger<DataService> logger, IAppCancellation appCancellation, IRuntimeSettings runtimeSettings,
                            TickerService tickerService, ITickerBankService tickerBankService, IStocksContextFactory contextFactory)
         {
@@ -52,8 +55,6 @@ namespace NumbersGoUp.Services
                 _logger.LogInformation("Done collecting bar history");
                 await GenerateMetrics(tickers);
                 _logger.LogInformation($"Completed metrics generation");
-                await CleanUp();
-                _logger.LogInformation($"Completed clean up");
                 await _tickerService.ApplyAverages();
                 _logger.LogInformation($"Completed calculation of averages");
             }
@@ -67,64 +68,16 @@ namespace NumbersGoUp.Services
                 _logger.LogInformation("Data retrieval and processing complete");
             }
         }
-        public async Task CleanUp()
+        /// <summary>
+        /// Collects bar history (LookbackYears back, or from the last stored bar) and generates metrics for the given tickers
+        /// only, without refreshing the ticker list. The simulator uses it to fill a database for a fixed set of tickers.
+        /// </summary>
+        public async Task CollectHistory(IEnumerable<Ticker> tickers)
         {
-#if DEBUG
-            return;
-#endif
-            var now = DateTime.Now;
-            if (now.DayOfWeek == DayOfWeek.Friday) //don't need to check every day
-            {
-                using (var stocksContext = _contextFactory.CreateDbContext())
-                {
-                    var cutoff = DateTimeOffset.Now.AddYears(-LookbackYears-1).ToUnixTimeMilliseconds();
-                    var bars = await stocksContext.HistoryBars.Where(b => b.BarDayMilliseconds < cutoff).ToListAsync(_appCancellation.Token);
-                    stocksContext.HistoryBars.RemoveRange(bars);
-                    var removed = await stocksContext.SaveChangesAsync(_appCancellation.Token);
-                    _logger.LogInformation($"Removed {removed} old records from history bars");
-                }
-            }
-        }
-        public async Task ValidateData()
-        {
-            var now = DateTime.Now;
-            var days = new List<MarketDay>();
-            for (var i = now.Year - LookbackYears; i < now.Year; i++)
-            {
-                _logger.LogInformation($"Retrieving all calendar days for year {i}");
-                days.AddRange(await _brokerService.GetMarketDays(i));
-            }
-            _logger.LogInformation($"Retrieving all calendar days for year {now.Year}");
-            for (var i = 1; i < now.Month; i++)
-            {
-                days.AddRange(await _brokerService.GetMarketDays(now.Year, i));
-            }
-            var currentMonthDays = await _brokerService.GetMarketDays(now.Year, now.Month);
-            days.AddRange(currentMonthDays.Where(d => d.Date.CompareTo(now) < 0));
-            foreach (var ticker in await _tickerService.GetTickers())
-            {
-                _logger.LogInformation($"Checking data for ticker {ticker.Symbol}");
-                using (var stocksContext = _contextFactory.CreateDbContext())
-                {
-                    var misses = 0;
-                    var bars = await stocksContext.HistoryBars.Where(b => b.Symbol == ticker.Symbol).ToListAsync();
-                    foreach (var bar in bars)
-                    {
-                        if (!days.Any(d => d.Date.CompareTo(bar.BarDay.Date) == 0))
-                        {
-                            misses++;
-                        }
-                    }
-                    if (misses > 0)
-                    {
-                        _logger.LogWarning($"Missing {misses} days of bar data for {ticker.Symbol}");
-                    }
-                    else
-                    {
-                        _logger.LogInformation($"100% bar data for {ticker.Symbol}");
-                    }
-                }
-            }
+            await _brokerService.Ready();
+            var list = tickers.ToList();
+            await StartCollection(list);
+            await GenerateMetrics(list);
         }
         public async Task<BarMetric> GetLastMetric(string symbol)
         {
@@ -166,7 +119,6 @@ namespace NumbersGoUp.Services
                             }
                         }
                     }, _appCancellation.Token));
-                    if (totalCount == 0) { await Task.Delay(1000); }
                     totalCount++;
                 }
                 await Task.WhenAll(tasks);
@@ -180,11 +132,11 @@ namespace NumbersGoUp.Services
             {
                 var symbol = ticker.Symbol;
                 var lastBar = await stocksContext.HistoryBars.Where(t => t.Symbol == symbol).OrderByDescending(t => t.BarDayMilliseconds).Take(1).FirstOrDefaultAsync(_appCancellation.Token);
+                var lastDay = await _brokerService.GetLastMarketDay();
                 if (!from.HasValue)
                 {
                     if (lastBar != null)
                     {
-                        var lastDay = await _brokerService.GetLastMarketDay();
                         if (lastBar.BarDay.Date.CompareTo(lastDay.Date) < 0)
                         {
                             from = lastBar.BarDay;
@@ -192,18 +144,33 @@ namespace NumbersGoUp.Services
                     }
                     else
                     {
-                        from = DateTime.Now.AddYears(0 - LookbackYears);
+                        from = Clock.GetLocalNow().DateTime.AddYears(0 - LookbackYears);
                     }
                 }
                 if (from.HasValue)
                 {
                     _logger.LogDebug($"Collecting bar history for {symbol}");
-                    var count = 0; HistoryBar previousBar = null;
+                    // Start from the last stored bar so a gap right after it is caught even when the fetch doesn't
+                    // return that day again (it depends on the machine's time zone).
+                    var count = 0; HistoryBar previousBar = lastBar; var gapDetected = false;
                     foreach (var bar in await _brokerService.GetBarHistoryDay(symbol, from.Value))
                     {
+                        // Only completed sessions. During market hours Schwab also returns today's unfinished bar; stored,
+                        // it would count as up to date and never be replaced by the final one. The next run picks it up.
+                        if (lastDay != null && bar.BarDay.Date.CompareTo(lastDay.Date) > 0) { continue; }
                         //just make sure
                         if (lastBar == null || lastBar.BarDay.CompareTo(bar.BarDay) < 0)
                         {
+                            // A gap (e.g. a long trading halt) would distort the metrics, so history deliberately stops
+                            // before it and the ticker is taken out of trading. Checked before the split test because a
+                            // price jump after a halt isn't a split.
+                            if (previousBar != null && bar.BarDay.Subtract(previousBar.BarDay).TotalDays > 10)
+                            {
+                                _logger.LogError($"Gap of {bar.BarDay.Subtract(previousBar.BarDay).TotalDays:0} days in {symbol} price history ({previousBar.BarDay:yyyy-MM-dd} to {bar.BarDay:yyyy-MM-dd}). " +
+                                                 $"History is frozen at {previousBar.BarDay:yyyy-MM-dd} and {symbol} is excluded from trading.");
+                                gapDetected = true;
+                                break;
+                            }
                             if (count == 0 && lastBar != null)
                             {
                                 var diff = (bar.Price() - lastBar.Price()) / lastBar.Price();
@@ -214,21 +181,23 @@ namespace NumbersGoUp.Services
                                     break;
                                 }
                             }
-                            if(previousBar != null && bar.BarDay.Subtract(previousBar.BarDay).TotalDays > 10)
-                            {
-                                _logger.LogWarning($"Gap detected for {ticker.Symbol}");
-                                break;
-                            }
                             bar.TickerId = ticker.Id;
                             stocksContext.HistoryBars.Add(bar);
                             count++;
                         }
-                        previousBar = bar;
+                        if (previousBar == null || bar.BarDay.CompareTo(previousBar.BarDay) >= 0) { previousBar = bar; }
                     }
                     if (stockSplit)
                     {
                         var remove = await stocksContext.HistoryBars.Where(t => t.Symbol == symbol).ToArrayAsync(_appCancellation.Token);
                         stocksContext.HistoryBars.RemoveRange(remove);
+                    }
+                    if (gapDetected)
+                    {
+                        // A score of 0 keeps the ticker out of the rebalancer's selection, so nothing new is bought.
+                        var dbTicker = await stocksContext.Tickers.FirstOrDefaultAsync(t => t.Id == ticker.Id, _appCancellation.Token);
+                        if (dbTicker != null) { dbTicker.PerformanceVector = 0; }
+                        ticker.PerformanceVector = 0;
                     }
                     await stocksContext.SaveChangesAsync(_appCancellation.Token);
                 }
@@ -236,7 +205,7 @@ namespace NumbersGoUp.Services
             }
             if (stockSplit)
             {
-                await StartDayCollection(ticker, DateTime.Now.AddYears(0 - LookbackYears));
+                await StartDayCollection(ticker, Clock.GetLocalNow().DateTime.AddYears(0 - LookbackYears));
             }
         }
 
@@ -266,7 +235,6 @@ namespace NumbersGoUp.Services
                             _logger.LogError(e, $"Error occurred generating metrics for {tickerLocal.Symbol}");
                         }
                     }, _appCancellation.Token));
-                    if (totalCount == 0) { await Task.Delay(1000); }
                     totalCount++;
                 }
                 await Task.WhenAll(tasks);
@@ -278,7 +246,7 @@ namespace NumbersGoUp.Services
         {
             using var stocksContext = _contextFactory.CreateDbContext();
             var symbol = ticker.Symbol;
-            var lookback = DateTime.Now.AddYears(0 - LookbackYears);
+            var lookback = Clock.GetLocalNow().DateTime.AddYears(0 - LookbackYears);
             var cutoff = new DateTimeOffset(lookback.Year, lookback.Month, lookback.Day, 0, 0, 0, TimeSpan.Zero).ToUnixTimeMilliseconds();
             var currentBarMetric = await stocksContext.BarMetrics.Where(t => t.Symbol == symbol).OrderByDescending(t => t.BarDayMilliseconds).Take(1).FirstOrDefaultAsync(_appCancellation.Token);
             cutoff = currentBarMetric != null ? currentBarMetric.BarDayMilliseconds - (_barLength * 2 * MILLIS_PER_DAY) : cutoff; //give buffer to cutoff
