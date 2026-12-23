@@ -27,6 +27,7 @@ namespace NumbersGoUpBase.Services
         private readonly double _encouragementMultiplier;
         private readonly CashReserveSettings _cashReserve;
         private readonly PositionCapSettings _positionCap;
+        private readonly bool _spreadBuys;
         /// <summary>Cash to keep for the reserve as of the last rebalance, in dollars; 0 when the reserve is off. The trader doesn't buy into it.</summary>
         public double CashReserveTarget { get; protected set; }
 
@@ -41,6 +42,7 @@ namespace NumbersGoUpBase.Services
             _encouragementMultiplier = Math.Min(Math.Max(double.TryParse(configuration[EnvParamKeys.ENCOURAGEMENT_MULTIPLIER], out var encouragementMultiplier) ? encouragementMultiplier : 0, -1), 1);
             _cashReserve = CashReserveSettings.From(configuration);
             _positionCap = PositionCapSettings.From(configuration);
+            _spreadBuys = SpreadBuys.IsEnabled(configuration);
         }
         // Virtual so TraderService can be tested with fixed rebalance decisions.
         public virtual async Task<IEnumerable<StockRebalancer>> Rebalance(IEnumerable<Position> positions, Balance balance)
@@ -222,6 +224,13 @@ namespace NumbersGoUpBase.Services
                     var trims = rebalancers.Where(r => r.IsReserveTrim).ToArray();
                     if (trims.Length > 0) { _logger.LogInformation($"Cash reserve: trimming {trims.Sum(r => -r.Diff):C2} from {trims.Length} holdings"); }
                 }
+            }
+            if (_spreadBuys)
+            {
+                var wanted = rebalancers.Sum(r => Math.Max(r.Diff, 0));
+                rebalancers = SpreadBuys.Apply(rebalancers, cash - CashReserveTarget);
+                var spread = rebalancers.Sum(r => Math.Max(r.Diff, 0));
+                if (spread < wanted) { _logger.LogInformation($"Spread buys: {wanted:C2} of buys shrunk to {spread:C2} over {rebalancers.Count(r => r.Diff > 0)} stocks"); }
             }
             return rebalancers;
         }
