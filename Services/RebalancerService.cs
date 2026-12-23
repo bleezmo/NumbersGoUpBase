@@ -9,7 +9,17 @@ namespace NumbersGoUpBase.Services
 {
     public class RebalancerService
     {
+        /// <summary>
+        /// Cash to set aside, in dollars. It counts as neither equity nor cash for everything else: targets, the position cap, the cash
+        /// reserve and the daily buy limit are worked out on what is left, so a balance equal to the minimum is no cash at all.
+        /// </summary>
         public double CashMinimum { get; }
+        /// <summary>The part of the account to work with once the <see cref="CashMinimum"/> is set aside.</summary>
+        public Balance WithoutCashMinimum(Balance balance) => new()
+        {
+            TradeableEquity = balance.TradeableEquity - Math.Max(CashMinimum, 0),
+            TradableCash = balance.TradableCash - Math.Max(CashMinimum, 0)
+        };
         private readonly int MAX_TICKER_COUNT;
         private readonly ILogger<PredicterService> _logger;
         private readonly TickerService _tickerService;
@@ -35,19 +45,20 @@ namespace NumbersGoUpBase.Services
         // Virtual so TraderService can be tested with fixed rebalance decisions.
         public virtual async Task<IEnumerable<StockRebalancer>> Rebalance(IEnumerable<Position> positions, Balance balance)
         {
-            var equity = balance.TradeableEquity;
-            var cash = balance.TradableCash;
+            var available = WithoutCashMinimum(balance);
+            var equity = available.TradeableEquity;
+            var cash = available.TradableCash;
             CashReserveTarget = 0;
             if (equity < 1)
             {
-                _logger.LogError($"No equity available! Skipping rebalance.");
+                _logger.LogError($"No equity available{(CashMinimum > 0 ? $" beyond the {CashMinimum:C2} cash minimum" : "")}! Skipping rebalance.");
                 return Enumerable.Empty<StockRebalancer>();
             }
-            if (cash < CashMinimum && (CashMinimum > 0 || cash < 0))
+            if (balance.TradableCash < CashMinimum && (CashMinimum > 0 || cash < 0))
             {
                 if (CashMinimum > 0)
                 {
-                    _predicterService.EncouragementMultiplier = Math.Min(_encouragementMultiplier, Math.Max(cash / CashMinimum, 0) - 1);
+                    _predicterService.EncouragementMultiplier = Math.Min(_encouragementMultiplier, Math.Max(balance.TradableCash / CashMinimum, 0) - 1);
                 }
                 else if (cash < 0)
                 {
@@ -173,7 +184,7 @@ namespace NumbersGoUpBase.Services
                     _logger.LogError($"Unable to rebalance {performanceTicker.Ticker.Symbol}. Position unavailable");
                 }
             }
-            if (cash < CashMinimum) { rebalancers = LimitSells(rebalancers, CashMinimum - cash); }
+            if (balance.TradableCash < CashMinimum) { rebalancers = LimitSells(rebalancers, CashMinimum - balance.TradableCash); }
             if (_positionCap.Enabled)
             {
                 rebalancers = PositionCap.Apply(rebalancers, selectedTickers, equity, _positionCap);
@@ -196,7 +207,7 @@ namespace NumbersGoUpBase.Services
                         reserveShare = CashReserve.TargetShare(history, _cashReserve);
                     }
                     rate = CashReserve.SellRate(streak, _cashReserve);
-                    _logger.LogInformation($"Cash reserve: market bullishness {bullish:0.00}, {streak} bullish days in a row, target {reserveShare:P1} of equity ({equity * reserveShare:C2}){(reserveShare < fullShare ? $" rising gradually to {fullShare:P1}" : "")}, cash {cash:C2}");
+                    _logger.LogInformation($"Cash reserve: market bullishness {bullish:0.00}, {streak} bullish days in a row, target {reserveShare:P1} of equity ({equity * reserveShare:C2}){(reserveShare < fullShare ? $" rising gradually to {fullShare:P1}" : "")}, cash {cash:C2}{(CashMinimum > 0 ? $" besides the {CashMinimum:C2} minimum" : "")}");
                 }
                 else
                 {

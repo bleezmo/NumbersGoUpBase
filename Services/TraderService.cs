@@ -200,9 +200,10 @@ namespace NumbersGoUp.Services
             }
             var remainingOrders = await _brokerService.GetOpenOrders();
             rebalancers = rebalancers.Where(r => !currentOrders.Any(o => o.Symbol == r.Symbol)).Where(r => !remainingOrders.Any(o => o.Symbol == r.Symbol));
-            // The cash reserve (when on) is kept like the cash minimum: buys only spend the cash above both.
-            var remainingBuyAmount = _account.Balance.TradableCash - Math.Max(_rebalancerService.CashMinimum, _rebalancerService.CashReserveTarget);
-            var maxDailyBuy = _account.Balance.TradeableEquity * 0.02;
+            // The cash minimum is set aside first; the cash reserve (when on) is then kept from what is left.
+            var available = _rebalancerService.WithoutCashMinimum(_account.Balance);
+            var remainingBuyAmount = available.TradableCash - _rebalancerService.CashReserveTarget;
+            var maxDailyBuy = available.TradeableEquity * 0.02;
             if (maxDailyBuy < remainingBuyAmount)
             {
                 maxDailyBuy = Math.Max(rebalancers.Where(r => r.Diff > 0).Select(r => r.Position?.AssetLastPrice ?? 0.0).Max(0.0), maxDailyBuy);
