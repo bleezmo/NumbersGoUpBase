@@ -33,8 +33,9 @@ namespace NumbersGoUp.Services
             _contextFactory = contextFactory;
             _runtimeSettings = runtimeSettings;
             _tickerPickProcessor = tickerPickProcessor;
-            _pickWeight = double.TryParse(configuration[EnvParamKeys.PICK_WEIGHT], out var pickWeight) ? pickWeight : DEFAULT_PICK_WEIGHT;
-            
+            var scoreSettings = TickerScoreSettings.From(configuration);
+            _pickWeight = scoreSettings.Enabled ? scoreSettings.PickWeight
+                        : double.TryParse(configuration[EnvParamKeys.PICK_WEIGHT], out var pickWeight) ? pickWeight : DEFAULT_PICK_WEIGHT;
         }
         public async Task<IEnumerable<Ticker>> GetTickers()
         {

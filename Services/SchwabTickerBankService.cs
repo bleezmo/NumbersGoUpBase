@@ -1,4 +1,5 @@
 ﻿using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using NumbersGoUp.Models;
 using NumbersGoUp.Services;
@@ -17,9 +18,12 @@ namespace NumbersGoUpBase.Services
         private readonly DateTime _lookbackDate;
         private readonly IRuntimeSettings _runtimeSettings;
         private readonly SchwabService _brokerService;
+        private readonly TickerScoreSettings _scoreSettings;
+        /// <summary>From the last download, by symbol. Only <see cref="TickerScore"/> uses it, right after the download, so it isn't stored.</summary>
+        private readonly Dictionary<string, double> _returnOnEquity = new Dictionary<string, double>();
 
         public SchwabTickerBankService(IStocksContextFactory contextFactory, IRuntimeSettings runtimeSettings, ITickerPickProcessor tickerPickProcessor,
-                                IAppCancellation appCancellation, ILogger<SchwabTickerBankService> logger, IBrokerService brokerService)
+                                IAppCancellation appCancellation, ILogger<SchwabTickerBankService> logger, IBrokerService brokerService, IConfiguration configuration)
         {
             _appCancellation = appCancellation;
             _logger = logger;
@@ -29,6 +33,7 @@ namespace NumbersGoUpBase.Services
             _runtimeSettings = runtimeSettings;
             _lookbackYears = runtimeSettings.LookbackYears;
             _lookbackDate = DateTime.Now.AddYears(-_lookbackYears);
+            _scoreSettings = TickerScoreSettings.From(configuration);
         }
         public async Task Load()
         {
@@ -52,6 +57,7 @@ namespace NumbersGoUpBase.Services
             var positions = await _brokerService.GetPositions();
             var symbols = tickerPicks.Select(t => t.Symbol).Concat(positions.Where(p => !tickerPicks.Any(t => t.Symbol == p.Symbol)).Select(p => p.Symbol)).ToArray();
             var fundamentals = await _brokerService.GetSchwabFinancials(symbols);
+            foreach (var fundamental in fundamentals) { _returnOnEquity[fundamental.Symbol] = fundamental.ReturnOnEquity; }
             using (var stocksContext = _contextFactory.CreateDbContext())
             {
                 var dbTickers = await stocksContext.TickerBank.ToArrayAsync(_appCancellation.Token);
@@ -129,6 +135,11 @@ namespace NumbersGoUpBase.Services
         }
         private async Task CalculatePerformance()
         {
+            if (_scoreSettings.Enabled && _returnOnEquity.Count == 0)
+            {
+                _logger.LogWarning("No fundamentals were downloaded; keeping the last ticker bank scores");
+                return;
+            }
             var now = DateTime.UtcNow;
             var nowMillis = new DateTimeOffset(now).ToUnixTimeMilliseconds();
             using (var stocksContext = _contextFactory.CreateDbContext())
@@ -150,6 +161,20 @@ namespace NumbersGoUpBase.Services
                     }
                 }
                 await stocksContext.SaveChangesAsync(_appCancellation.Token);
+                if (_scoreSettings.Enabled)
+                {
+                    _logger.LogInformation($"Scoring {tickers.Count} eligible of {dbTickers.Length} bank tickers with {TickerScoreSettings.SECTION}");
+                    var scores = TickerScore.Calculate(tickers, symbol => _returnOnEquity.TryGetValue(symbol, out var roe) ? roe : null, _scoreSettings);
+                    for (var i = 0; i < tickers.Count; i++)
+                    {
+                        tickers[i].LastCalculatedPerformance = now;
+                        tickers[i].LastCalculatedPerformanceMillis = nowMillis;
+                        tickers[i].PerformanceVector = scores[i];
+                        stocksContext.TickerBank.Update(tickers[i]);
+                    }
+                    await stocksContext.SaveChangesAsync(_appCancellation.Token);
+                    return;
+                }
                 Func<BankTicker, double> performanceFn1 = (t) => t.Earnings;
                 Func<BankTicker, double> performanceFn2 = (t) => t.Growth;
                 Func<BankTicker, double> performanceFn3 = (t) => t.PriceChangeAvg;
