@@ -158,8 +158,9 @@ namespace NumbersGoUp.Services
                         // Only completed sessions. During market hours Schwab also returns today's unfinished bar; stored,
                         // it would count as up to date and never be replaced by the final one. The next run picks it up.
                         if (lastDay != null && bar.BarDay.Date.CompareTo(lastDay.Date) > 0) { continue; }
-                        //just make sure
-                        if (lastBar == null || lastBar.BarDay.CompareTo(bar.BarDay) < 0)
+                        // One bar a day. Schwab changes the time of a day's bar (05:00 UTC in the evening, 06:00 the next morning), so
+                        // compare dates: by time, a day collected in the evening was stored again the next morning.
+                        if (previousBar == null || previousBar.BarDay.Date.CompareTo(bar.BarDay.Date) < 0)
                         {
                             // A gap (e.g. a long trading halt) would distort the metrics, so history deliberately stops
                             // before it and the ticker is taken out of trading. Checked before the split test because a
