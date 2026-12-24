@@ -125,6 +125,9 @@ namespace NumbersGoUpBase.Services
                         toUpdate.Add(dbTicker);
                     }
                 }
+                // Schwab's fundamentals have no sector; the fund the picks come from does. A pick without one keeps what's stored.
+                var sectors = tickerPicks.Where(t => !string.IsNullOrWhiteSpace(t.Sector)).GroupBy(t => t.Symbol).ToDictionary(g => g.Key, g => g.First().Sector);
+                foreach (var dbTicker in toAdd.Concat(toUpdate)) { if (sectors.TryGetValue(dbTicker.Symbol, out var sector)) { dbTicker.Sector = sector; } }
                 stocksContext.TickerBank.RemoveRange(toRemove);
                 await stocksContext.SaveChangesAsync(_appCancellation.Token);
                 stocksContext.TickerBank.UpdateRange(toUpdate);

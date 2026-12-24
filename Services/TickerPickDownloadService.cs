@@ -133,6 +133,11 @@ namespace NumbersGoUpBase.Services
             return chosen.Select(h => new SelectedPick(h, Math.Round(100 * h.MarketValue / top, 4))).ToList();
         }
 
+        /// <summary>The sector of every equity in the fund, by symbol, whether or not it can be a pick. A symbol held twice keeps its larger holding's.</summary>
+        public static Dictionary<string, string> Sectors(IEnumerable<FundHolding> holdings) =>
+            holdings.Where(h => h.AssetClass == "Equity" && !string.IsNullOrWhiteSpace(h.Symbol) && h.Symbol != "-" && !string.IsNullOrWhiteSpace(h.Sector) && h.Sector != "-")
+                    .GroupBy(h => h.Symbol).ToDictionary(g => g.Key, g => g.MaxBy(h => h.MarketValue).Sector);
+
         /// <summary>The picks as list entries, in order.</summary>
         public static List<TickerPickEntry> ToEntries(IEnumerable<SelectedPick> picks) =>
             picks.Select(p => new TickerPickEntry(p.Holding.Symbol, p.Score, p.Holding.Sector ?? string.Empty, p.Holding.Name ?? string.Empty)).ToList();
@@ -193,6 +198,8 @@ namespace NumbersGoUpBase.Services
 
         public TickerPickSettings Settings { get; }
         public string BackupPath { get; }
+        /// <summary>The sector of every stock in the last download, by symbol; empty until <see cref="Refresh"/> downloads one.</summary>
+        public IReadOnlyDictionary<string, string> FundSectors { get; private set; } = new Dictionary<string, string>();
 
         public TickerPickDownloadService(IConfiguration configuration, IHttpClientFactory httpClientFactory, ITickerPickStore store, IAppCancellation appCancellation, ILogger<TickerPickDownloadService> logger)
         {
@@ -242,6 +249,17 @@ namespace NumbersGoUpBase.Services
             }
             var entries = TickerPickSelection.ToEntries(picks);
             await Replace(entries);
+            // Held stocks and tickers that aren't picks get their sector here; new picks get theirs with the next ticker bank load.
+            FundSectors = TickerPickSelection.Sectors(holdings);
+            try
+            {
+                var filled = await _store.SaveSectors(FundSectors, _appCancellation.Token);
+                _logger.LogInformation($"Updated the sector of {filled} stored tickers from the fund");
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                _logger.LogWarning(e, "The new picks are saved, but the sectors of the other stored tickers couldn't be updated");
+            }
             var bySector = string.Join(", ", picks.GroupBy(p => p.Holding.Sector).OrderByDescending(g => g.Count()).Select(g => $"{g.Key} {g.Count()}"));
             _logger.LogInformation($"Saved {picks.Count} ticker picks (holdings as of {asOf ?? "unknown"}): {bySector}");
             return entries;

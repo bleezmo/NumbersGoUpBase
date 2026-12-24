@@ -90,5 +90,7 @@ namespace NumbersGoUp.Utils
     {
         public string Symbol { get; set; }
         public double Score { get; set; }
+        /// <summary>The fund's sector for the ticker; empty when unknown.</summary>
+        public string Sector { get; set; } = string.Empty;
     }
 }

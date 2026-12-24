@@ -12,6 +12,11 @@ namespace NumbersGoUp.Utils
         Task<List<TickerPickEntry>> Load(CancellationToken cancellationToken = default);
         /// <summary>Replaces the whole list, in the order given.</summary>
         Task Save(IReadOnlyList<TickerPickEntry> picks, CancellationToken cancellationToken = default);
+        /// <summary>
+        /// Fills in the sector of every stored pick, ticker and bank ticker found in <paramref name="sectors"/> (by symbol), leaving the
+        /// others and everything else alone. Returns how many stocks changed.
+        /// </summary>
+        Task<int> SaveSectors(IReadOnlyDictionary<string, string> sectors, CancellationToken cancellationToken = default);
         /// <summary>When the list was last saved, or null when it's empty.</summary>
         Task<DateTime?> LastUpdatedUtc(CancellationToken cancellationToken = default);
     }
@@ -40,7 +45,7 @@ namespace NumbersGoUp.Utils
                 {
                     _logger.LogError("The TickerPicks table is empty: no ticker picks. Refresh them on NGUI's Picks page, or run RUN_TYPE=picks.");
                 }
-                _tickers = picks.Select(p => new TickerPick { Symbol = p.Symbol, Score = p.Score }).ToList();
+                _tickers = picks.Select(p => new TickerPick { Symbol = p.Symbol, Score = p.Score, Sector = p.Sector }).ToList();
             }
             return _tickers;
         }
