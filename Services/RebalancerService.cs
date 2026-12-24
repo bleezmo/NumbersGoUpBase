@@ -28,11 +28,15 @@ namespace NumbersGoUpBase.Services
         private readonly CashReserveSettings _cashReserve;
         private readonly PositionCapSettings _positionCap;
         private readonly bool _spreadBuys;
+        private readonly OffListSellingSettings _offListSelling;
+        private readonly IOffListHoldingStore _offListHoldings;
+        /// <summary>Source of the current time. System clock in production; tests substitute a fixed one.</summary>
+        internal TimeProvider Clock { get; set; } = TimeProvider.System;
         /// <summary>Cash to keep for the reserve as of the last rebalance, in dollars; 0 when the reserve is off. The trader doesn't buy into it.</summary>
         public double CashReserveTarget { get; protected set; }
 
         public RebalancerService(ILogger<PredicterService> logger, TickerService tickerService, IConfiguration configuration, 
-                                 PredicterService predicterService)
+                                 PredicterService predicterService, IOffListHoldingStore offListHoldings = null)
         {
             _logger = logger;
             _tickerService = tickerService;
@@ -43,6 +47,8 @@ namespace NumbersGoUpBase.Services
             _cashReserve = CashReserveSettings.From(configuration);
             _positionCap = PositionCapSettings.From(configuration);
             _spreadBuys = SpreadBuys.IsEnabled(configuration);
+            _offListSelling = OffListSellingSettings.From(configuration);
+            _offListHoldings = offListHoldings;
         }
         // Virtual so TraderService can be tested with fixed rebalance decisions.
         public virtual async Task<IEnumerable<StockRebalancer>> Rebalance(IEnumerable<Position> positions, Balance balance)
@@ -97,6 +103,7 @@ namespace NumbersGoUpBase.Services
                 }
             }
             var selectedTickers = selectedTickersBuffer.OrderByDescending(t => t.Ticker.PerformanceVector).ToArray();
+            var offListDays = _offListSelling.Enabled ? await CountOffListDays(allTickers, selectedTickers, positions) : null;
             double totalPerformance = 0.0;
             for (var i = 0; i < selectedTickers.Length; i++)
             {
@@ -106,6 +113,7 @@ namespace NumbersGoUpBase.Services
                 {
                     prediction.SellMultiplier = prediction.SellMultiplier * (performanceTicker.MeetsRequirements ? 0.3 : 1);
                     prediction.BuyMultiplier = prediction.BuyMultiplier * (performanceTicker.MeetsRequirements ? 1 : 0);
+                    if (offListDays != null && offListDays.TryGetValue(performanceTicker.Ticker.Symbol, out var days)) { prediction.SellMultiplier = OffListSelling.SellSignal(prediction.SellMultiplier, days, _offListSelling); }
                 }
                 performanceTicker.TickerPrediction = prediction;
                 performanceTicker.Position = positions.FirstOrDefault(p => p.Symbol == performanceTicker.Ticker.Symbol);
@@ -143,7 +151,12 @@ namespace NumbersGoUpBase.Services
                 else if (position != null && position.MarketValue.HasValue && position.MarketValue.Value > 0)
                 {
                     var marketValue = position.MarketValue.Value;
-                    if (marketValue > 0)
+                    if (offListDays != null && offListDays.ContainsKey(performanceTicker.Ticker.Symbol) && OffListSelling.SellsOut(marketValue, equity, prediction.SellMultiplier, _offListSelling))
+                    {
+                        // Exactly the market value, so the trader sells every share.
+                        rebalancers.Add(new StockRebalancer(performanceTicker.Ticker, -marketValue, prediction) { Position = position });
+                    }
+                    else if (marketValue > 0)
                     {
                         var diffPerc = (targetValue - marketValue) * 100.0 / marketValue;
                         var diff = targetValue - marketValue;
@@ -233,6 +246,33 @@ namespace NumbersGoUpBase.Services
                 if (spread < wanted) { _logger.LogInformation($"Spread buys: {wanted:C2} of buys shrunk to {spread:C2} over {rebalancers.Count(r => r.Diff > 0)} stocks"); }
             }
             return rebalancers;
+        }
+        /// <summary>
+        /// Market days in a row that each holding has been off the list and past the rank of <see cref="OffListSelling"/>, counting today.
+        /// If the counts can't be read or saved, the rebalance goes on without the rule.
+        /// </summary>
+        private async Task<Dictionary<string, int>> CountOffListDays(IEnumerable<Ticker> allTickers, IEnumerable<PerformanceTicker> selectedTickers, IEnumerable<Position> positions)
+        {
+            if (_offListHoldings == null)
+            {
+                _logger.LogError("Off-list selling: nowhere to keep the day counts; rebalancing without it");
+                return null;
+            }
+            try
+            {
+                var pastRank = allTickers.OrderByDescending(t => t.PerformanceVector).Skip(_offListSelling.PastRank).Select(t => t.Symbol).ToHashSet();
+                var held = positions.Where(p => p.MarketValue > 0).Select(p => p.Symbol).ToHashSet();
+                var due = selectedTickers.Where(t => !t.MeetsRequirements && held.Contains(t.Ticker.Symbol) && pastRank.Contains(t.Ticker.Symbol)).Select(t => t.Ticker.Symbol);
+                var counts = OffListSelling.Count(await _offListHoldings.Load(), due, Clock.GetLocalNow().Date);
+                await _offListHoldings.Save(counts);
+                _logger.LogInformation($"Off-list selling: {counts.Count} holdings past rank {_offListSelling.PastRank}{(counts.Count > 0 ? $", up to {counts.Max(c => c.Days)} market days in a row" : "")}");
+                return counts.ToDictionary(c => c.Symbol, c => c.Days);
+            }
+            catch (Exception e)
+            {
+                _logger.LogError(e, "Off-list selling: the day counts could not be read or saved; rebalancing without it");
+                return null;
+            }
         }
         /// <summary>
         /// Under the cash minimum (or overdrawn) every target shrinks, to nothing at worst, so nearly every holding asks to be sold. Keep
