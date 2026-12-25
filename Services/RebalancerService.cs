@@ -26,13 +26,14 @@ namespace NumbersGoUpBase.Services
         private readonly PredicterService _predicterService;
         private readonly double _encouragementMultiplier;
         private readonly CashReserveSettings _cashReserve;
+        private readonly FixedCashSettings _fixedCash;
         private readonly PositionCapSettings _positionCap;
         private readonly bool _spreadBuys;
         private readonly OffListSellingSettings _offListSelling;
         private readonly IOffListHoldingStore _offListHoldings;
         /// <summary>Source of the current time. System clock in production; tests substitute a fixed one.</summary>
         internal TimeProvider Clock { get; set; } = TimeProvider.System;
-        /// <summary>Cash to keep for the reserve as of the last rebalance, in dollars; 0 when the reserve is off. The trader doesn't buy into it.</summary>
+        /// <summary>Cash to keep for the reserve or fixed cash as of the last rebalance, in dollars; 0 when both are off. The trader doesn't buy into it.</summary>
         public double CashReserveTarget { get; protected set; }
 
         public RebalancerService(ILogger<PredicterService> logger, TickerService tickerService, IConfiguration configuration, 
@@ -45,6 +46,7 @@ namespace NumbersGoUpBase.Services
             MAX_TICKER_COUNT = int.TryParse(configuration[EnvParamKeys.MAX_TICKER_COUNT], out var maxTickerCount) ? maxTickerCount : 50;
             _encouragementMultiplier = Math.Min(Math.Max(double.TryParse(configuration[EnvParamKeys.ENCOURAGEMENT_MULTIPLIER], out var encouragementMultiplier) ? encouragementMultiplier : 0, -1), 1);
             _cashReserve = CashReserveSettings.From(configuration);
+            _fixedCash = FixedCashSettings.From(configuration);
             _positionCap = PositionCapSettings.From(configuration);
             _spreadBuys = SpreadBuys.IsEnabled(configuration);
             _offListSelling = OffListSellingSettings.From(configuration);
@@ -208,8 +210,17 @@ namespace NumbersGoUpBase.Services
                     _logger.LogInformation($"Position cap: {t.Ticker.Symbol} is {t.Position.MarketValue / equity:P1} of equity, over the {_positionCap.Max:P0} cap");
                 }
             }
+            if (_fixedCash.Enabled)
+            {
+                CashReserveTarget = equity * _fixedCash.Share;
+                _logger.LogInformation($"Fixed cash: target {_fixedCash.Share:P1} of equity ({CashReserveTarget:C2}), cash {cash:C2}{(CashMinimum > 0 ? $" besides the {CashMinimum:C2} minimum" : "")}");
+                if (_cashReserve.Enabled) { _logger.LogWarning("The cash reserve is ignored while fixed cash is on"); }
+                rebalancers = FixedCash.Apply(rebalancers, selectedTickers, equity, cash, CashReserveTarget, _fixedCash);
+                var trims = rebalancers.Where(r => r.IsReserveTrim).ToArray();
+                if (trims.Length > 0) { _logger.LogInformation($"Fixed cash: trimming {trims.Sum(r => -r.Diff):C2} from {trims.Length} holdings"); }
+            }
             var reserveShare = 0.0;
-            if (_cashReserve.Enabled)
+            if (_cashReserve.Enabled && !_fixedCash.Enabled)
             {
                 var trend = await _predicterService.GetMarketTrend();
                 double rate = 0;
@@ -217,12 +228,24 @@ namespace NumbersGoUpBase.Services
                 {
                     reserveShare = CashReserve.TargetShare(bullish, _cashReserve);
                     var fullShare = reserveShare;
-                    if (_cashReserve.DailyTargetRise > 0 && await _predicterService.GetMarketBullishHistory(CashReserve.TargetHistoryDays(_cashReserve)) is { Length: > 0 } history)
+                    var waiting = false;
+                    var recordHistory = _cashReserve.WaitForRecordHigh ? await _predicterService.GetMarketRecordHistory(CashReserve.RecordHistoryDays(_cashReserve)) : null;
+                    if (recordHistory is { Length: > 0 })
+                    {
+                        (reserveShare, waiting) = CashReserve.TargetShare(recordHistory, _cashReserve);
+                    }
+                    else if (_cashReserve.DailyTargetRise > 0 && await _predicterService.GetMarketBullishHistory(CashReserve.TargetHistoryDays(_cashReserve)) is { Length: > 0 } history)
                     {
                         reserveShare = CashReserve.TargetShare(history, _cashReserve);
                     }
                     rate = CashReserve.SellRate(streak, _cashReserve);
-                    _logger.LogInformation($"Cash reserve: market bullishness {bullish:0.00}, {streak} bullish days in a row, target {reserveShare:P1} of equity ({equity * reserveShare:C2}){(reserveShare < fullShare ? $" rising gradually to {fullShare:P1}" : "")}, cash {cash:C2}{(CashMinimum > 0 ? $" besides the {CashMinimum:C2} minimum" : "")}");
+                    if (_cashReserve.WaitForRecordHigh && recordHistory is not { Length: > 0 })
+                    {
+                        // Today only: keeping cash for a day is easier to undo than spending a reserve that should have been kept.
+                        _logger.LogError("Cash reserve: the S&P 500's record closes are unavailable; using the target as if it weren't waiting for one, without trimming");
+                        rate = 0;
+                    }
+                    _logger.LogInformation($"Cash reserve: market bullishness {bullish:0.00}, {streak} bullish days in a row, target {reserveShare:P1} of equity ({equity * reserveShare:C2}){(waiting ? bullish < 0 ? ", waiting for a bullish market and a record S&P 500 close" : ", waiting for a record S&P 500 close" : reserveShare < fullShare ? $" rising gradually to {fullShare:P1}" : "")}, cash {cash:C2}{(CashMinimum > 0 ? $" besides the {CashMinimum:C2} minimum" : "")}");
                 }
                 else
                 {
@@ -337,7 +360,7 @@ namespace NumbersGoUpBase.Services
         public Position Position { get; set; }
         /// <summary>Shares to sell, when the sell was worked out in whole shares; otherwise the trader divides the diff by the price.</summary>
         public double? SellQty { get; init; }
-        /// <summary>A trim to build the cash reserve (<see cref="CashReserve"/>): it skips the sell cooldown and doesn't start one.</summary>
+        /// <summary>A trim to build the cash reserve (<see cref="CashReserve"/>) or <see cref="FixedCash"/>: it skips the sell cooldown and doesn't start one.</summary>
         public bool IsReserveTrim { get; init; }
     }
 }

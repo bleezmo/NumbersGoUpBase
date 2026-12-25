@@ -13,6 +13,10 @@ namespace NumbersGoUp.Services
     public class PredicterService
     {
         public const int FEATURE_HISTORY_DAY = 7;
+        /// <summary>Schwab's symbol for the S&amp;P 500, whose record closes the cash reserve can wait for.</summary>
+        public const string RECORD_INDEX = "$SPX";
+        /// <summary>Where the index's history starts, so that its records are all-time ones. Schwab has it from 1990.</summary>
+        private static readonly DateTime RECORD_INDEX_FROM = new(1990, 1, 1, 0, 0, 0, DateTimeKind.Utc);
         private readonly ILogger<PredicterService> _logger;
         private readonly IAppCancellation _appCancellation;
         private readonly IBrokerService _brokerService;
@@ -35,19 +39,42 @@ namespace NumbersGoUp.Services
         /// Virtual so RebalancerService can be tested with a fixed market.
         /// </summary>
         public virtual async Task<(double Bullish, int Streak)?> GetMarketTrend() =>
-            await LoadMarketTrend(400) is (double[] bullish, int[] streak) ? (bullish[^1], streak[^1]) : null;
+            await LoadMarketTrend(400) is (_, double[] bullish, int[] streak) ? (bullish[^1], streak[^1]) : null;
         /// <summary>
         /// The market bullishness of the last marketDays days up to today, oldest first (fewer if there isn't that much history);
         /// null when <see cref="GetMarketTrend"/> is.
         /// </summary>
-        public virtual async Task<double[]> GetMarketBullishHistory(int marketDays)
+        public virtual async Task<double[]> GetMarketBullishHistory(int marketDays) =>
+            await LoadMarketTrend(CalendarDays(marketDays)) is (_, double[] bullish, _) ? bullish.Skip(MarketTrend.SLOW_DAYS - 1).TakeLast(marketDays).ToArray() : null;
+        /// <summary>
+        /// As <see cref="GetMarketBullishHistory"/>, with whether the S&amp;P 500 (<see cref="RECORD_INDEX"/>) closed at an all-time high on
+        /// each day. Null when either is unavailable, or the index's prices don't cover those days.
+        /// </summary>
+        public virtual async Task<(double Bullish, bool RecordHigh)[]> GetMarketRecordHistory(int marketDays)
         {
-            // Calendar days for the days asked for plus the slow average's warm-up, with room for holidays.
-            var calendarDays = Math.Max(400, (int)((marketDays + MarketTrend.SLOW_DAYS) * 1.5) + 14);
-            if (await LoadMarketTrend(calendarDays) is not (double[] bullish, int[])) { return null; }
-            return bullish.Skip(MarketTrend.SLOW_DAYS - 1).TakeLast(marketDays).ToArray();
+            if (await LoadMarketTrend(CalendarDays(marketDays)) is not (long[] allDays, double[] bullish, _)) { return null; }
+            var days = allDays.Skip(MarketTrend.SLOW_DAYS - 1).TakeLast(marketDays).ToArray();
+            (long Millis, double Close)[] closes;
+            try
+            {
+                closes = (await _brokerService.GetBarHistoryDay(RECORD_INDEX, RECORD_INDEX_FROM)).Select(b => (b.BarDayMilliseconds, b.ClosePrice)).OrderBy(c => c.BarDayMilliseconds).ToArray();
+            }
+            catch (Exception e) when (!_appCancellation.IsCancellationRequested)
+            {
+                _logger.LogError(e, $"Unable to retrieve the price history of {RECORD_INDEX}");
+                return null;
+            }
+            if (closes.Length == 0 || MarketTrend.Date(closes[0].Millis) >= MarketTrend.Date(days[0]) || MarketTrend.Date(closes[^1].Millis) < MarketTrend.Date(days[^1]))
+            {
+                _logger.LogError($"The price history of {RECORD_INDEX} {(closes.Length == 0 ? "is empty" : $"({MarketTrend.Date(closes[0].Millis):yyyy-MM-dd} to {MarketTrend.Date(closes[^1].Millis):yyyy-MM-dd}) doesn't cover {MarketTrend.Date(days[0]):yyyy-MM-dd} to {MarketTrend.Date(days[^1]):yyyy-MM-dd}")}");
+                return null;
+            }
+            var records = MarketTrend.RecordHighs(days, closes);
+            return bullish.TakeLast(days.Length).Zip(records).ToArray();
         }
-        private async Task<(double[] Bullish, int[] Streak)?> LoadMarketTrend(int calendarDays)
+        /// <summary>Calendar days that hold this many market days plus the slow average's warm-up, with room for holidays.</summary>
+        private static int CalendarDays(int marketDays) => Math.Max(400, (int)((marketDays + MarketTrend.SLOW_DAYS) * 1.5) + 14);
+        private async Task<(long[] Days, double[] Bullish, int[] Streak)?> LoadMarketTrend(int calendarDays)
         {
             var since = Clock.GetUtcNow().AddDays(-calendarDays).ToUnixTimeMilliseconds();
             List<(string Symbol, long Millis, double Close)> rows;
@@ -70,7 +97,7 @@ namespace NumbersGoUp.Services
                 _logger.LogWarning($"Market trend is out of date: latest day {DateTimeOffset.FromUnixTimeMilliseconds(trend.Days[last]):yyyy-MM-dd}");
                 return null;
             }
-            return (trend.Bullish, trend.Streak);
+            return trend;
         }
         // Virtual so RebalancerService can be tested with fixed predictions.
         public virtual async Task<Prediction> Predict(Ticker ticker)

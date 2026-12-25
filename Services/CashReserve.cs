@@ -36,6 +36,11 @@ namespace NumbersGoUpBase.Services
         public double DailyTargetRise { get; init; }
         /// <summary>Sell holdings to fill the reserve. When false, buys just pause until dividends and normal sells fill it.</summary>
         public bool SellToFill { get; init; } = true;
+        /// <summary>
+        /// After a bearish market, keep no reserve until the S&amp;P 500 sets its first record close with the market bullish again. A
+        /// reserve kept from before is still spent as the market turns bearish.
+        /// </summary>
+        public bool WaitForRecordHigh { get; init; }
 
         public static CashReserveSettings From(IConfiguration configuration)
         {
@@ -53,6 +58,7 @@ namespace NumbersGoUpBase.Services
                 SkipWinnersFullAt = Math.Max(Number(nameof(SkipWinnersFullAt), defaults.SkipWinnersFullAt), 0),
                 DailyTargetRise = Math.Clamp(Number(nameof(DailyTargetRise), defaults.DailyTargetRise), 0, 1),
                 SellToFill = !bool.TryParse(section[nameof(SellToFill)], out var sell) || sell,
+                WaitForRecordHigh = bool.TryParse(section[nameof(WaitForRecordHigh)], out var wait) && wait,
             };
         }
     }
@@ -92,6 +98,43 @@ namespace NumbersGoUpBase.Services
         /// <summary>Market days of history after which the starting point no longer affects a gradual target (at most 1000).</summary>
         public static int TargetHistoryDays(CashReserveSettings settings) =>
             settings.DailyTargetRise > 0 ? (int)Math.Min(Math.Ceiling(settings.Max / settings.DailyTargetRise) + 1, 1000) : 1;
+
+        /// <summary>
+        /// The share of equity to hold as cash today with <see cref="CashReserveSettings.WaitForRecordHigh"/>, given each market day up to
+        /// today (oldest first) and whether the S&amp;P 500 closed at a record on it, and whether the reserve is still waiting for one. As
+        /// <see cref="TargetShare(IReadOnlyList{double}, CashReserveSettings)"/>, except that the target is 0 from the end of a bearish
+        /// market until the first record, and in a bearish one it only falls (a gradual target still below it may keep climbing to it). Not
+        /// waiting before the first bearish day.
+        /// </summary>
+        public static (double Share, bool Waiting) TargetShare(IReadOnlyList<(double Bullish, bool RecordHigh)> days, CashReserveSettings settings)
+        {
+            double share = 0, previous = 0;
+            var waiting = false;
+            for (var i = 0; i < days.Count; i++)
+            {
+                var (bullish, recordHigh) = days[i];
+                var target = TargetShare(bullish, settings);
+                if (bullish < 0)
+                {
+                    waiting = true;
+                    if (i > 0) { target = Math.Min(target, previous); }
+                }
+                else
+                {
+                    if (bullish > 0 && recordHigh) { waiting = false; }
+                    if (waiting) { target = 0; }
+                }
+                previous = target;
+                share = i > 0 && settings.DailyTargetRise > 0 ? Math.Min(target, share + settings.DailyTargetRise) : target;
+            }
+            return (share, waiting);
+        }
+
+        /// <summary>
+        /// Market days of history to work out <see cref="CashReserveSettings.WaitForRecordHigh"/> from: about three years more than a
+        /// gradual target needs, to reach back to a bearish market.
+        /// </summary>
+        public static int RecordHistoryDays(CashReserveSettings settings) => TargetHistoryDays(settings) + 750;
 
         /// <summary>The most of equity to trim today after <paramref name="streak"/> bullish days in a row.</summary>
         public static double SellRate(int streak, CashReserveSettings settings) =>

@@ -18,19 +18,21 @@ namespace NumbersGoUp.Utils
 
         /// <summary>
         /// Bullishness for every day with at least <see cref="MIN_TICKERS_PER_DAY"/> tickers trading, oldest first, and how many
-        /// days in a row it has been above zero. Days before there are <see cref="SLOW_DAYS"/> of history read 0.
+        /// days in a row it has been above zero. Days before there are <see cref="SLOW_DAYS"/> of history read 0. Days are UTC dates, as
+        /// Schwab gives the same day's bar different times for different tickers; each comes back as the latest of those times.
         /// </summary>
         /// <param name="closes">Each ticker's daily (bar day milliseconds, close), in any order.</param>
         public static (long[] Days, double[] Bullish, int[] Streak) Compute(IEnumerable<IEnumerable<(long Millis, double Close)>> closes)
         {
-            var returnsByDay = new SortedDictionary<long, (double Sum, int Count)>();
+            var returnsByDay = new SortedDictionary<DateTime, (double Sum, int Count, long Millis)>();
             foreach (var series in closes)
             {
                 var bars = series.Where(b => b.Close > 0).OrderBy(b => b.Millis).ToArray();
                 for (var i = 1; i < bars.Length; i++)
                 {
                     var r = Math.Log(bars[i].Close / bars[i - 1].Close);
-                    returnsByDay[bars[i].Millis] = returnsByDay.TryGetValue(bars[i].Millis, out var s) ? (s.Sum + r, s.Count + 1) : (r, 1);
+                    var date = Date(bars[i].Millis);
+                    returnsByDay[date] = returnsByDay.TryGetValue(date, out var s) ? (s.Sum + r, s.Count + 1, Math.Max(s.Millis, bars[i].Millis)) : (r, 1, bars[i].Millis);
                 }
             }
             var days = returnsByDay.Where(d => d.Value.Count >= MIN_TICKERS_PER_DAY).ToArray();
@@ -51,7 +53,27 @@ namespace NumbersGoUp.Utils
                 }
                 streak[i] = bullish[i] > 0 ? (i > 0 ? streak[i - 1] : 0) + 1 : 0;
             }
-            return (days.Select(d => d.Key).ToArray(), bullish, streak);
+            return (days.Select(d => d.Value.Millis).ToArray(), bullish, streak);
+        }
+
+        /// <summary>The UTC date of a bar.</summary>
+        public static DateTime Date(long millis) => DateTimeOffset.FromUnixTimeMilliseconds(millis).UtcDateTime.Date;
+
+        /// <summary>
+        /// Which of the market days (bar day milliseconds, oldest first) an index closed at a record high, given its daily closes in any
+        /// order: above every earlier close in them, so they should go back well before the first day.
+        /// </summary>
+        public static bool[] RecordHighs(IReadOnlyList<long> days, IEnumerable<(long Millis, double Close)> closes)
+        {
+            var records = new HashSet<DateTime>();
+            var high = 0.0;
+            foreach (var (millis, close) in closes.OrderBy(c => c.Millis))
+            {
+                if (close <= high) { continue; }
+                if (high > 0) { records.Add(Date(millis)); }
+                high = close;
+            }
+            return days.Select(d => records.Contains(Date(d))).ToArray();
         }
     }
 }
