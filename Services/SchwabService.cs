@@ -229,6 +229,25 @@ namespace NumbersGoUpBase.Services
             }).Where(b => b != null).OrderBy(b => b.BarDayMilliseconds);
         }
 
+        public async Task<IEnumerable<MinuteBar>> GetMinuteBars(string symbol, int minutes, DateTimeOffset from, DateTimeOffset to)
+        {
+            await Ready();
+            await _rateLimiter.LimitSchwabRate();
+            var history = await GetResponse<SchwabHistory>(string.Format(SchwabConfig.MinuteHistoryEndpoint, Uri.EscapeDataString(symbol), minutes, from.ToUnixTimeMilliseconds(), to.ToUnixTimeMilliseconds()));
+            if (history?.Candles == null) { return Enumerable.Empty<MinuteBar>(); }
+            return history.Candles.Where(bar => !bar.IsInvalid()).Select(bar => new MinuteBar
+            {
+                Symbol = symbol,
+                Minutes = minutes,
+                BarTimeMilliseconds = bar.Datetime.Value,
+                OpenPrice = bar.Open.Value,
+                HighPrice = bar.High.Value,
+                LowPrice = bar.Low.Value,
+                ClosePrice = bar.Close.Value,
+                Volume = bar.Volume
+            }).OrderBy(b => b.BarTimeMilliseconds);
+        }
+
         public async Task<Quote> GetLastTrade(string symbol)
         {
             await Ready();
@@ -334,36 +353,36 @@ namespace NumbersGoUpBase.Services
         {
             await Ready();
             await _rateLimiter.LimitSchwabRate();
-            var order = limit.HasValue ? SchwabOrder.DefaultLimitSell(Math.Round(limit.Value, 2, MidpointRounding.AwayFromZero), qty, symbol) : SchwabOrder.DefaultMarketSell(qty, symbol);
-            var response = await _schwabClient.PostAsJsonAsync(string.Format(SchwabConfig.OrderEndpoint, _accountHashValue), order, jsonSerializerOptions, _appCancellation.Token);
-            response.EnsureSuccessStatusCode();
-            var location = response.Headers.Location;
-            var responseOrder = await GetResponse<SchwabOrder>(location.AbsolutePath);
-            var executionLeg = responseOrder.OrderActivityCollection?.FirstOrDefault()?.ExecutionLegs?.FirstOrDefault();
-            return new BrokerOrder
-            {
-                BrokerOrderId = responseOrder.OrderId.ToString(),
-                OrderSide = OrderSide.Sell,
-                Symbol = symbol
-            };
+            return await PlaceOrder(OrderSide.Sell, symbol, limit.HasValue ? SchwabOrder.DefaultLimitSell(Math.Round(limit.Value, 2, MidpointRounding.AwayFromZero), qty, symbol) : SchwabOrder.DefaultMarketSell(qty, symbol));
         }
 
         public async Task<BrokerOrder> Buy(string symbol, double qty, double? limit = null)
         {
             await Ready();
             await _rateLimiter.LimitSchwabRate();
-            var order = limit.HasValue ? SchwabOrder.DefaultLimitBuy(Math.Round(limit.Value, 2, MidpointRounding.AwayFromZero), qty, symbol) : SchwabOrder.DefaultMarketBuy(qty, symbol);
-            var response = await _schwabClient.PostAsJsonAsync(string.Format(SchwabConfig.OrderEndpoint, _accountHashValue), order, jsonSerializerOptions, _appCancellation.Token);
+            return await PlaceOrder(OrderSide.Buy, symbol, limit.HasValue ? SchwabOrder.DefaultLimitBuy(Math.Round(limit.Value, 2, MidpointRounding.AwayFromZero), qty, symbol) : SchwabOrder.DefaultMarketBuy(qty, symbol));
+        }
+        /// <summary>
+        /// Throws when Schwab doesn't accept the order. Once it has, the order is live, so this always returns it: reading it back only
+        /// confirms the id that's already in the response's Location header.
+        /// </summary>
+        private async Task<BrokerOrder> PlaceOrder(OrderSide side, string symbol, SchwabOrder order)
+        {
+            using var response = await _schwabClient.PostAsJsonAsync(string.Format(SchwabConfig.OrderEndpoint, _accountHashValue), order, jsonSerializerOptions, _appCancellation.Token);
             response.EnsureSuccessStatusCode();
             var location = response.Headers.Location;
-            var responseOrder = await GetResponse<SchwabOrder>(location.AbsolutePath);
-            var executionLeg = responseOrder.OrderActivityCollection?.FirstOrDefault()?.ExecutionLegs?.FirstOrDefault();
-            return new BrokerOrder
+            var path = location == null ? null : location.IsAbsoluteUri ? location.AbsolutePath : location.OriginalString;
+            var id = path?.TrimEnd('/').Split('/').Last();
+            try
             {
-                BrokerOrderId = responseOrder.OrderId.ToString(),
-                OrderSide = OrderSide.Buy,
-                Symbol = symbol
-            };
+                var placed = await GetResponse<SchwabOrder>(path);
+                if (placed.OrderId > 0) { id = placed.OrderId.ToString(); }
+            }
+            catch (Exception e)
+            {
+                _logger.LogError(e, $"The {side} order for {symbol} was accepted but could not be read back. Using order id {id ?? "(none returned)"}");
+            }
+            return new BrokerOrder { BrokerOrderId = id, OrderSide = side, Symbol = symbol };
         }
 
         public async Task<IEnumerable<BrokerOrder>> GetOpenOrders()

@@ -17,6 +17,14 @@ namespace NumbersGoUp.Services
         private static readonly int _barLength = new int[] { VOLEMA_LENGTH, ALMA_LENGTH, SMA2_LENGTH, RSI_LENGTH, SMA_LENGTH, SMA3_LENGTH }.Max();
         private const long MILLIS_PER_HOUR = 60 * 60 * 1000;
         private const long MILLIS_PER_DAY = 24 * MILLIS_PER_HOUR;
+        /// <summary>How many days of stored prices each collection compares with Schwab's current ones.</summary>
+        private const int CHECK_DAYS = 60;
+        /// <summary>A stored close further than this from Schwab's current one means Schwab restated the ticker's past prices.</summary>
+        private const double CHANGED_PRICE = 0.005;
+        /// <summary>The least part of the stored days Schwab must return before its history replaces the stored one.</summary>
+        private const double MIN_REPLACED = 0.9;
+        /// <summary>A one-day move worth a warning: it may be a split Schwab hasn't applied to the older prices yet.</summary>
+        private const double LARGE_MOVE = 0.4;
 
         private readonly IBrokerService _brokerService;
         private readonly ILogger<DataService> _logger;
@@ -26,6 +34,9 @@ namespace NumbersGoUp.Services
         private readonly IStocksContextFactory _contextFactory;
 
         public int LookbackYears { get; }
+
+        /// <summary>Stocks to compare every stored price of, not just the last CHECK_DAYS, even when their history is up to date (RUN_TYPE=checkprices).</summary>
+        public Func<string, bool> CheckAllHistory { get; set; } = _ => false;
 
         /// <summary>Source of the current time. System clock in production; tests substitute a fixed one.</summary>
         internal TimeProvider Clock { get; set; } = TimeProvider.System;
@@ -125,89 +136,101 @@ namespace NumbersGoUp.Services
             }
             _logger.LogInformation($"Collected history for {totalCount} tickers");
         }
-        private async Task StartDayCollection(Ticker ticker, DateTime? from = null)
+        /// <summary>
+        /// Adds the days after the last stored bar. Schwab restates older prices after a split, a spin-off or a special dividend,
+        /// sometimes days later, so stored prices are first compared with its current ones; if any differ, the ticker's whole
+        /// history is replaced. Otherwise the change would look like a price move to every metric.
+        /// </summary>
+        private async Task StartDayCollection(Ticker ticker)
         {
-            var stockSplit = false;
-            using (var stocksContext = _contextFactory.CreateDbContext())
+            using var stocksContext = _contextFactory.CreateDbContext();
+            var symbol = ticker.Symbol;
+            var historyStart = Clock.GetLocalNow().DateTime.AddYears(0 - LookbackYears);
+            var checkAll = CheckAllHistory(symbol);
+            var lastBar = await stocksContext.HistoryBars.Where(t => t.Symbol == symbol).OrderByDescending(t => t.BarDayMilliseconds).Take(1).FirstOrDefaultAsync(_appCancellation.Token);
+            var lastDay = await _brokerService.GetLastMarketDay();
+            if (lastBar != null && !checkAll && lastBar.BarDay.Date.CompareTo(lastDay.Date) >= 0) { return; }
+
+            _logger.LogDebug($"Collecting bar history for {symbol}");
+            var from = lastBar == null || checkAll ? historyStart : lastBar.BarDay.AddDays(-CHECK_DAYS);
+            var bars = (await _brokerService.GetBarHistoryDay(symbol, from)).ToList();
+            if (lastBar != null && await FindChangedPrice(stocksContext, symbol, bars) is string change)
             {
-                var symbol = ticker.Symbol;
-                var lastBar = await stocksContext.HistoryBars.Where(t => t.Symbol == symbol).OrderByDescending(t => t.BarDayMilliseconds).Take(1).FirstOrDefaultAsync(_appCancellation.Token);
-                var lastDay = await _brokerService.GetLastMarketDay();
-                if (!from.HasValue)
+                // Fetched before anything is removed, and saved together with the removal, so a failure keeps the old history.
+                var history = checkAll ? bars : (await _brokerService.GetBarHistoryDay(symbol, historyStart)).ToList();
+                var start = new DateTimeOffset(historyStart.Date, TimeSpan.Zero).ToUnixTimeMilliseconds();
+                var stored = await stocksContext.HistoryBars.CountAsync(t => t.Symbol == symbol && t.BarDayMilliseconds >= start, _appCancellation.Token);
+                var replacements = history.Where(b => b.BarDay.Date.CompareTo(lastBar.BarDay.Date) <= 0).Select(b => b.BarDay.Date).Distinct().Count();
+                if (replacements >= stored * MIN_REPLACED)
                 {
-                    if (lastBar != null)
-                    {
-                        if (lastBar.BarDay.Date.CompareTo(lastDay.Date) < 0)
-                        {
-                            from = lastBar.BarDay;
-                        }
-                    }
-                    else
-                    {
-                        from = Clock.GetLocalNow().DateTime.AddYears(0 - LookbackYears);
-                    }
+                    _logger.LogWarning($"Schwab changed the past prices of {symbol} ({change}), e.g. after a split, spin-off or special dividend. Replacing its price history.");
+                    stocksContext.HistoryBars.RemoveRange(await stocksContext.HistoryBars.Where(t => t.Symbol == symbol).ToArrayAsync(_appCancellation.Token));
+                    bars = history;
+                    lastBar = null;
                 }
-                if (from.HasValue)
+                else
                 {
-                    _logger.LogDebug($"Collecting bar history for {symbol}");
-                    // Start from the last stored bar so a gap right after it is caught even when the fetch doesn't
-                    // return that day again (it depends on the machine's time zone).
-                    var count = 0; HistoryBar previousBar = lastBar; var gapDetected = false;
-                    foreach (var bar in await _brokerService.GetBarHistoryDay(symbol, from.Value))
-                    {
-                        // Only completed sessions. During market hours Schwab also returns today's unfinished bar; stored,
-                        // it would count as up to date and never be replaced by the final one. The next run picks it up.
-                        if (lastDay != null && bar.BarDay.Date.CompareTo(lastDay.Date) > 0) { continue; }
-                        // One bar a day. Schwab changes the time of a day's bar (05:00 UTC in the evening, 06:00 the next morning), so
-                        // compare dates: by time, a day collected in the evening was stored again the next morning.
-                        if (previousBar == null || previousBar.BarDay.Date.CompareTo(bar.BarDay.Date) < 0)
-                        {
-                            // A gap (e.g. a long trading halt) would distort the metrics, so history deliberately stops
-                            // before it and the ticker is taken out of trading. Checked before the split test because a
-                            // price jump after a halt isn't a split.
-                            if (previousBar != null && bar.BarDay.Subtract(previousBar.BarDay).TotalDays > 10)
-                            {
-                                _logger.LogError($"Gap of {bar.BarDay.Subtract(previousBar.BarDay).TotalDays:0} days in {symbol} price history ({previousBar.BarDay:yyyy-MM-dd} to {bar.BarDay:yyyy-MM-dd}). " +
-                                                 $"History is frozen at {previousBar.BarDay:yyyy-MM-dd} and {symbol} is excluded from trading.");
-                                gapDetected = true;
-                                break;
-                            }
-                            if (count == 0 && lastBar != null)
-                            {
-                                var diff = (bar.Price() - lastBar.Price()) / lastBar.Price();
-                                if (Math.Abs(diff) > 0.4) //possible stock split detected
-                                {
-                                    _logger.LogWarning($"Stock split detected for {ticker.Symbol}");
-                                    stockSplit = true;
-                                    break;
-                                }
-                            }
-                            bar.TickerId = ticker.Id;
-                            stocksContext.HistoryBars.Add(bar);
-                            count++;
-                        }
-                        if (previousBar == null || bar.BarDay.CompareTo(previousBar.BarDay) >= 0) { previousBar = bar; }
-                    }
-                    if (stockSplit)
-                    {
-                        var remove = await stocksContext.HistoryBars.Where(t => t.Symbol == symbol).ToArrayAsync(_appCancellation.Token);
-                        stocksContext.HistoryBars.RemoveRange(remove);
-                    }
-                    if (gapDetected)
-                    {
-                        // A score of 0 keeps the ticker out of the rebalancer's selection, so nothing new is bought.
-                        var dbTicker = await stocksContext.Tickers.FirstOrDefaultAsync(t => t.Id == ticker.Id, _appCancellation.Token);
-                        if (dbTicker != null) { dbTicker.PerformanceVector = 0; }
-                        ticker.PerformanceVector = 0;
-                    }
-                    await stocksContext.SaveChangesAsync(_appCancellation.Token);
+                    _logger.LogError($"Schwab changed the past prices of {symbol} ({change}) but returned only {replacements} of {stored} days. Keeping the stored price history.");
                 }
-                _logger.LogDebug($"Completed bar history collection for {symbol}");
             }
-            if (stockSplit)
+
+            // Start from the last stored bar so a gap right after it is caught even when the fetch doesn't
+            // return that day again (it depends on the machine's time zone).
+            var previousBar = lastBar; var gapDetected = false;
+            foreach (var bar in bars)
             {
-                await StartDayCollection(ticker, Clock.GetLocalNow().DateTime.AddYears(0 - LookbackYears));
+                // Only completed sessions. During market hours Schwab also returns today's unfinished bar; stored,
+                // it would count as up to date and never be replaced by the final one. The next run picks it up.
+                if (lastDay != null && bar.BarDay.Date.CompareTo(lastDay.Date) > 0) { continue; }
+                // One bar a day. Schwab changes the time of a day's bar (05:00 UTC in the evening, 06:00 the next morning), so
+                // compare dates: by time, a day collected in the evening was stored again the next morning.
+                if (previousBar == null || previousBar.BarDay.Date.CompareTo(bar.BarDay.Date) < 0)
+                {
+                    // A gap (e.g. a long trading halt) would distort the metrics, so history deliberately stops
+                    // before it and the ticker is taken out of trading.
+                    if (previousBar != null && bar.BarDay.Subtract(previousBar.BarDay).TotalDays > 10)
+                    {
+                        _logger.LogError($"Gap of {bar.BarDay.Subtract(previousBar.BarDay).TotalDays:0} days in {symbol} price history ({previousBar.BarDay:yyyy-MM-dd} to {bar.BarDay:yyyy-MM-dd}). " +
+                                         $"History is frozen at {previousBar.BarDay:yyyy-MM-dd} and {symbol} is excluded from trading.");
+                        gapDetected = true;
+                        break;
+                    }
+                    if (lastBar != null && Math.Abs(bar.Price() / previousBar.Price() - 1) > LARGE_MOVE)
+                    {
+                        _logger.LogWarning($"{symbol} moved {bar.Price() / previousBar.Price() - 1:P0} on {bar.BarDay:yyyy-MM-dd}. If that is a split or spin-off, its history is replaced once Schwab restates the older prices.");
+                    }
+                    bar.TickerId = ticker.Id;
+                    stocksContext.HistoryBars.Add(bar);
+                }
+                if (previousBar == null || bar.BarDay.CompareTo(previousBar.BarDay) >= 0) { previousBar = bar; }
             }
+            if (gapDetected)
+            {
+                // A score of 0 keeps the ticker out of the rebalancer's selection, so nothing new is bought.
+                var dbTicker = await stocksContext.Tickers.FirstOrDefaultAsync(t => t.Id == ticker.Id, _appCancellation.Token);
+                if (dbTicker != null) { dbTicker.PerformanceVector = 0; }
+                ticker.PerformanceVector = 0;
+            }
+            await stocksContext.SaveChangesAsync(_appCancellation.Token);
+            _logger.LogDebug($"Completed bar history collection for {symbol}");
+        }
+
+        /// <summary>The first stored close that differs from Schwab's current one for the same day, described for the log; null if none does.</summary>
+        private async Task<string> FindChangedPrice(StocksContext stocksContext, string symbol, List<HistoryBar> bars)
+        {
+            if (bars.Count == 0) { return null; }
+            var first = new DateTimeOffset(bars.Min(b => b.BarDay).Date, TimeSpan.Zero).ToUnixTimeMilliseconds();
+            var stored = await stocksContext.HistoryBars.AsNoTracking().Where(t => t.Symbol == symbol && t.BarDayMilliseconds >= first).OrderBy(t => t.BarDayMilliseconds)
+                                            .Select(t => new { t.BarDay, t.ClosePrice }).ToListAsync(_appCancellation.Token);
+            var current = bars.GroupBy(b => b.BarDay.Date).ToDictionary(g => g.Key, g => g.Last().ClosePrice);
+            foreach (var bar in stored)
+            {
+                if (current.TryGetValue(bar.BarDay.Date, out var price) && Math.Abs(price / bar.ClosePrice - 1) > CHANGED_PRICE)
+                {
+                    return $"{bar.BarDay:yyyy-MM-dd} closed at {bar.ClosePrice:0.00##}, now {price:0.00##}";
+                }
+            }
+            return null;
         }
 
         private async Task GenerateMetrics(IEnumerable<Ticker> tickers)

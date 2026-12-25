@@ -152,7 +152,9 @@ namespace NumbersGoUp.Services
             {
                 orders = await stocksContext.Orders.Where(o => o.TimeLocalMilliseconds > lastMarketDayMillis && o.Account == _account.AccountId).Include(o => o.Ticker).ToArrayAsync(_appCancellation.Token);
                 // A second run on the same day would otherwise record the same fills again.
-                var brokerOrderIds = orders.Select(o => o.BrokerOrderId).Where(id => id != null).ToArray();
+                foreach (var order in orders.Where(o => o.BrokerOrderId == null)) { _logger.LogError($"The {order.Side} order for {order.Symbol} has no Schwab order id, so its fill can't be looked up"); }
+                orders = orders.Where(o => o.BrokerOrderId != null).ToArray();
+                var brokerOrderIds = orders.Select(o => o.BrokerOrderId).ToArray();
                 var recorded = (await stocksContext.OrderHistories
                     .Where(h => h.Account == _account.AccountId && brokerOrderIds.Contains(h.BrokerOrderId))
                     .Select(h => h.BrokerOrderId)
@@ -273,12 +275,13 @@ namespace NumbersGoUp.Services
                 if(qty > 0)
                 {
                     _logger.LogInformation($"Selling {qty} shares of {rebalancer.Symbol} with buy/sell multiplier {rebalancer.Prediction.BuyMultiplier}/{rebalancer.Prediction.SellMultiplier}");
-                    BrokerOrder brokerOrder = await _brokerService.Sell(rebalancer.Symbol, qty, targetPrice);
+                    var (brokerOrder, _) = await PlaceOrder("sell", rebalancer.Symbol, () => _brokerService.Sell(rebalancer.Symbol, qty, targetPrice));
                     if (brokerOrder != null)
                     {
                         using (var stocksContext = _contextFactory.CreateDbContext())
                         {
-                            var lastBuyOrder = await stocksContext.OrderHistories.Where(o => o.Account == _account.AccountId && o.Symbol == rebalancer.Symbol && o.Side == OrderSide.Buy).OrderByDescending(o => o.TimeLocalMilliseconds).Take(1).FirstOrDefaultAsync(_appCancellation.Token);
+                            // The order is live now, so it's recorded even if the run is being stopped.
+                            var lastBuyOrder = await stocksContext.OrderHistories.Where(o => o.Account == _account.AccountId && o.Symbol == rebalancer.Symbol && o.Side == OrderSide.Buy).OrderByDescending(o => o.TimeLocalMilliseconds).Take(1).FirstOrDefaultAsync(CancellationToken.None);
 
                             stocksContext.Orders.Add(new DbOrder
                             {
@@ -296,7 +299,7 @@ namespace NumbersGoUp.Services
                                 AvgEntryPrice = position.AverageEntryPrice ?? 0.0,
                                 BrokerOrderId = brokerOrder.BrokerOrderId
                             });
-                            await stocksContext.SaveChangesAsync(_appCancellation.Token);
+                            await stocksContext.SaveChangesAsync(CancellationToken.None);
                         }
                         _logger.LogInformation($"Submitted sell order for {rebalancer.Symbol} at price {targetPrice:C2}");
                     }
@@ -305,6 +308,24 @@ namespace NumbersGoUp.Services
                         _logger.LogError($"Failed to execute sell order for {rebalancer.Symbol}");
                     }
                 }
+            }
+        }
+
+        /// <summary>
+        /// Places one order. If it fails, the error is logged and the order is null, so the remaining orders still go out.
+        /// MayBePlaced: there was no clear refusal (e.g. a timeout), so Schwab may have taken the order.
+        /// </summary>
+        private async Task<(BrokerOrder Order, bool MayBePlaced)> PlaceOrder(string side, string symbol, Func<Task<BrokerOrder>> place)
+        {
+            try
+            {
+                return (await place(), false);
+            }
+            catch (Exception e) when (!_appCancellation.IsCancellationRequested)
+            {
+                var refused = e is HttpRequestException { StatusCode: >= System.Net.HttpStatusCode.BadRequest and < System.Net.HttpStatusCode.InternalServerError };
+                _logger.LogError(e, refused ? $"Schwab refused the {side} order for {symbol}" : $"No clear answer to the {side} order for {symbol}. It may have been placed: check it at Schwab");
+                return (null, !refused);
             }
         }
 
@@ -393,7 +414,7 @@ namespace NumbersGoUp.Services
                 {
                     buyAmt = qty * targetPrice;
                     _logger.LogInformation($"Buying {qty} shares of {rebalancer.Symbol} with buy/sell multiplier {rebalancer.Prediction.BuyMultiplier}/{rebalancer.Prediction.SellMultiplier}");
-                    var brokerOrder = await _brokerService.Buy(rebalancer.Symbol, qty, targetPrice);
+                    var (brokerOrder, mayBePlaced) = await PlaceOrder("buy", rebalancer.Symbol, () => _brokerService.Buy(rebalancer.Symbol, qty, targetPrice));
                     if (brokerOrder != null)
                     {
                         //just approximate here. it's probably fine
@@ -416,12 +437,14 @@ namespace NumbersGoUp.Services
                                 AvgEntryPrice = rebalancer.Position?.AverageEntryPrice ?? 0,
                                 BrokerOrderId = brokerOrder.BrokerOrderId
                             });
-                            await stocksContext.SaveChangesAsync(_appCancellation.Token);
+                            await stocksContext.SaveChangesAsync(CancellationToken.None);
                         }
                         _logger.LogInformation($"Submitted buy order for {rebalancer.Symbol} at price {targetPrice:C2}. Remaining amount for buys {remainingBuyAmount:C2}");
                     }
                     else
                     {
+                        // Without a clear answer the money may be spent, so the other buys mustn't use it.
+                        if (mayBePlaced) { remainingBuyAmount -= buyAmt; }
                         _logger.LogError($"Failed to execute buy order for {rebalancer.Symbol}");
                     }
                 }

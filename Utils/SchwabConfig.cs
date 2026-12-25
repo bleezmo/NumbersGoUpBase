@@ -13,6 +13,8 @@ namespace NumbersGoUpBase.Utils
         public const string BaseUrl = "https://api.schwabapi.com";
         public const string TokenRefreshEndpoint = "/v1/oauth/token";
         public const string PriceHistoryEndpoint = "/marketdata/v1/pricehistory?symbol={0}&periodType=year&period=5&frequencyType=daily&startDate={1}";
+        /// <summary>Bars of {1} minutes between two times (Unix milliseconds), regular hours only.</summary>
+        public const string MinuteHistoryEndpoint = "/marketdata/v1/pricehistory?symbol={0}&periodType=day&frequencyType=minute&frequency={1}&startDate={2}&endDate={3}&needExtendedHoursData=false";
         public const string QuoteEndpoint = "/marketdata/v1/quotes?symbols={0}&fields=quote&indicative=false";
         public const string AccountsEndpoint = "/trader/v1/accounts/accountNumbers";
         public const string AccountDetailsEndpoint = "/trader/v1/accounts/{0}?fields=positions";

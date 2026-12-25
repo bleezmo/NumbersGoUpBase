@@ -14,6 +14,9 @@ namespace NumbersGoUp.Services
 
         Task<IEnumerable<HistoryBar>> GetBarHistoryDay(string symbol, DateTime from);
 
+        /// <summary>Bars of 1, 5, 10, 15 or 30 minutes, oldest first. Schwab only keeps recent ones, so this can start later than <paramref name="from"/>.</summary>
+        Task<IEnumerable<MinuteBar>> GetMinuteBars(string symbol, int minutes, DateTimeOffset from, DateTimeOffset to);
+
         Task<Quote> GetLastTrade(string symbol);
 
         Task<IEnumerable<Position>> GetPositions();
