@@ -8,14 +8,12 @@ using System.Linq;
 namespace NumbersGoUp.Services
 {
     /// <summary>
-    /// Settings for <see cref="TickerScore"/>, from the "TickerScore" configuration section. Off by default: the ticker bank is then
-    /// scored as before and "PickWeight" applies.
+    /// The weights of <see cref="TickerScore"/>, from the "TickerScore" configuration section.
     /// </summary>
     public class TickerScoreSettings
     {
         public const string SECTION = "TickerScore";
-        public bool Enabled { get; init; }
-        /// <summary>The fund pick score's share of a ticker's final score, instead of "PickWeight". The two were tested together: at 0.1 and 0.25 this score did worse than the old one.</summary>
+        /// <summary>The fund pick score's share of a ticker's final score. Tested together with the weights: at 0.1 and 0.25 this score did worse than the one before it.</summary>
         public double PickWeight { get; init; } = 0.5;
         public double PriceTrend { get; init; } = 2;
         public double Earnings { get; init; } = 1;
@@ -32,7 +30,6 @@ namespace NumbersGoUp.Services
                 double.TryParse(section[key], NumberStyles.Float, CultureInfo.InvariantCulture, out var v) && v >= 0 && double.IsFinite(v) ? Math.Min(v, max) : fallback;
             var settings = new TickerScoreSettings
             {
-                Enabled = bool.TryParse(section[nameof(Enabled)], out var enabled) && enabled,
                 PickWeight = Read(nameof(PickWeight), defaults.PickWeight, 1),
                 PriceTrend = Read(nameof(PriceTrend), defaults.PriceTrend, 1000),
                 Earnings = Read(nameof(Earnings), defaults.Earnings, 1000),
@@ -42,7 +39,7 @@ namespace NumbersGoUp.Services
             };
             // Without any weight every ticker would score the same.
             return settings.PriceTrend + settings.Earnings + settings.CurrentRatio + settings.LowDebt + settings.ReturnOnEquity > 0
-                ? settings : new TickerScoreSettings { Enabled = settings.Enabled, PickWeight = settings.PickWeight };
+                ? settings : new TickerScoreSettings { PickWeight = settings.PickWeight };
         }
     }
 

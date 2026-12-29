@@ -11,7 +11,6 @@ namespace NumbersGoUp.Services
         public const int PERFORMANCE_AVGS_LOOKBACK = 375;
 
 
-        private const double DEFAULT_PICK_WEIGHT = 0.1;
 
         private readonly IAppCancellation _appCancellation;
         private readonly ILogger<TickerService> _logger;
@@ -33,9 +32,7 @@ namespace NumbersGoUp.Services
             _contextFactory = contextFactory;
             _runtimeSettings = runtimeSettings;
             _tickerPickProcessor = tickerPickProcessor;
-            var scoreSettings = TickerScoreSettings.From(configuration);
-            _pickWeight = scoreSettings.Enabled ? scoreSettings.PickWeight
-                        : double.TryParse(configuration[EnvParamKeys.PICK_WEIGHT], out var pickWeight) ? pickWeight : DEFAULT_PICK_WEIGHT;
+            _pickWeight = TickerScoreSettings.From(configuration).PickWeight;
         }
         public async Task<IEnumerable<Ticker>> GetTickers()
         {

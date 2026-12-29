@@ -11,8 +11,8 @@ namespace NumbersGoUp.Services
     public class TraderService
     {
         public const double MAX_COOLDOWN_DAYS = 35;
-        private const string DISABLE_SELLS = "DisableSells";
-        private const string DISABLE_BUYS = "DisableBuys";
+        public const string DISABLE_SELLS = "DisableSells";
+        public const string DISABLE_BUYS = "DisableBuys";
 
         private readonly IAppCancellation _appCancellation;
         private readonly ILogger<TraderService> _logger;

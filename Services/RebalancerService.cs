@@ -29,6 +29,7 @@ namespace NumbersGoUpBase.Services
         private readonly FixedCashSettings _fixedCash;
         private readonly PositionCapSettings _positionCap;
         private readonly bool _spreadBuys;
+        private readonly bool _logGapBuys;
         private readonly OffListSellingSettings _offListSelling;
         private readonly IOffListHoldingStore _offListHoldings;
         /// <summary>Source of the current time. System clock in production; tests substitute a fixed one.</summary>
@@ -49,6 +50,7 @@ namespace NumbersGoUpBase.Services
             _fixedCash = FixedCashSettings.From(configuration);
             _positionCap = PositionCapSettings.From(configuration);
             _spreadBuys = SpreadBuys.IsEnabled(configuration);
+            _logGapBuys = LogGapBuys.IsEnabled(configuration);
             _offListSelling = OffListSellingSettings.From(configuration);
             _offListHoldings = offListHoldings;
         }
@@ -105,7 +107,7 @@ namespace NumbersGoUpBase.Services
                 }
             }
             var selectedTickers = selectedTickersBuffer.OrderByDescending(t => t.Ticker.PerformanceVector).ToArray();
-            var offListDays = _offListSelling.Enabled ? await CountOffListDays(allTickers, selectedTickers, positions) : null;
+            var offListDays = await CountOffListDays(allTickers, selectedTickers, positions);
             double totalPerformance = 0.0;
             for (var i = 0; i < selectedTickers.Length; i++)
             {
@@ -134,6 +136,7 @@ namespace NumbersGoUpBase.Services
             }
             var tickerEquity = equity * _predicterService.EncouragementMultiplier.DoubleReduce(0, -1);
             var barMetrics = new List<BarMetric>();
+            var buySizes = new List<string>();
             foreach (var performanceTicker in selectedTickers)
             {
                 var prediction = performanceTicker.TickerPrediction;
@@ -147,8 +150,8 @@ namespace NumbersGoUpBase.Services
                 var position = performanceTicker.Position;
                 if (position == null && targetValue > 0 && performanceTicker.MeetsRequirements && cash > 0)
                 {
-                    rebalancers.Add(new StockRebalancer(performanceTicker.Ticker, targetValue, prediction));
-
+                    var size = await BuySize(performanceTicker.Ticker.Symbol, prediction, buySizes);
+                    if (size > 0) { rebalancers.Add(new StockRebalancer(performanceTicker.Ticker, targetValue * size, prediction)); }
                 }
                 else if (position != null && position.MarketValue.HasValue && position.MarketValue.Value > 0)
                 {
@@ -166,7 +169,7 @@ namespace NumbersGoUpBase.Services
                         {
                             if (performanceTicker.MeetsRequirements && cash > (position.AssetLastPrice ?? 0))
                             {
-                                diffPerc *= 1 - prediction.SellMultiplier;
+                                diffPerc *= (1 - prediction.SellMultiplier) * await BuySize(performanceTicker.Ticker.Symbol, prediction, buySizes);
                             }
                             else { diffPerc = 0; }
                         }
@@ -201,6 +204,7 @@ namespace NumbersGoUpBase.Services
                     _logger.LogError($"Unable to rebalance {performanceTicker.Ticker.Symbol}. Position unavailable");
                 }
             }
+            if (buySizes.Count > 0) { _logger.LogInformation($"Log gap buys: {string.Join(", ", buySizes)}"); }
             if (balance.TradableCash < CashMinimum) { rebalancers = LimitSells(rebalancers, CashMinimum - balance.TradableCash); }
             if (_positionCap.Enabled)
             {
@@ -269,6 +273,15 @@ namespace NumbersGoUpBase.Services
                 if (spread < wanted) { _logger.LogInformation($"Spread buys: {wanted:C2} of buys shrunk to {spread:C2} over {rebalancers.Count(r => r.Diff > 0)} stocks"); }
             }
             return rebalancers;
+        }
+        /// <summary>What <see cref="LogGapBuys"/> multiplies a buy by: 1 when it's off, or when the stock's gap isn't known.</summary>
+        private async Task<double> BuySize(string symbol, Prediction prediction, List<string> sizes)
+        {
+            if (!_logGapBuys || prediction.RecentBarMetric == null) { return 1; }
+            var gap = await _predicterService.GetLogGap(symbol, prediction.RecentBarMetric.BarDayMilliseconds);
+            var size = gap.HasValue ? LogGapBuys.Size(gap.Value) : 1;
+            sizes.Add($"{symbol} {size:0.00} ({(gap.HasValue ? $"gap {gap:0.0}" : "no gap")})");
+            return size;
         }
         /// <summary>
         /// Market days in a row that each holding has been off the list and past the rank of <see cref="OffListSelling"/>, counting today.

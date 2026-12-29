@@ -138,7 +138,7 @@ namespace NumbersGoUpBase.Services
         }
         private async Task CalculatePerformance()
         {
-            if (_scoreSettings.Enabled && _returnOnEquity.Count == 0)
+            if (_returnOnEquity.Count == 0)
             {
                 _logger.LogWarning("No fundamentals were downloaded; keeping the last ticker bank scores");
                 return;
@@ -164,58 +164,14 @@ namespace NumbersGoUpBase.Services
                     }
                 }
                 await stocksContext.SaveChangesAsync(_appCancellation.Token);
-                if (_scoreSettings.Enabled)
+                _logger.LogInformation($"Scoring {tickers.Count} eligible of {dbTickers.Length} bank tickers");
+                var scores = TickerScore.Calculate(tickers, symbol => _returnOnEquity.TryGetValue(symbol, out var roe) ? roe : null, _scoreSettings);
+                for (var i = 0; i < tickers.Count; i++)
                 {
-                    _logger.LogInformation($"Scoring {tickers.Count} eligible of {dbTickers.Length} bank tickers with {TickerScoreSettings.SECTION}");
-                    var scores = TickerScore.Calculate(tickers, symbol => _returnOnEquity.TryGetValue(symbol, out var roe) ? roe : null, _scoreSettings);
-                    for (var i = 0; i < tickers.Count; i++)
-                    {
-                        tickers[i].LastCalculatedPerformance = now;
-                        tickers[i].LastCalculatedPerformanceMillis = nowMillis;
-                        tickers[i].PerformanceVector = scores[i];
-                        stocksContext.TickerBank.Update(tickers[i]);
-                    }
-                    await stocksContext.SaveChangesAsync(_appCancellation.Token);
-                    return;
-                }
-                Func<BankTicker, double> performanceFn1 = (t) => t.Earnings;
-                Func<BankTicker, double> performanceFn2 = (t) => t.Growth;
-                Func<BankTicker, double> performanceFn3 = (t) => t.PriceChangeAvg;
-                Func<BankTicker, double> performanceFn4 = (t) => Math.Max(t.CurrentRatio, 0);
-                Func<BankTicker, double> performanceFn5 = (t) => t.DividendYield;
-                Func<BankTicker, double> performanceRFn1 = (t) => Math.Max(t.DebtEquityRatio, 0);
-                var minmax1 = new MinMaxStore<BankTicker>(performanceFn1);
-                var minmax2 = new MinMaxStore<BankTicker>(performanceFn2);
-                var minmax3 = new MinMaxStore<BankTicker>(performanceFn3);
-                var minmax4 = new MinMaxStore<BankTicker>(performanceFn4);
-                var minmax5 = new MinMaxStore<BankTicker>(performanceFn5);
-                var minmax6 = new MinMaxStore<BankTicker>(performanceRFn1);
-                foreach (var ticker in tickers)
-                {
-                    minmax1.Run(ticker);
-                    minmax2.Run(ticker);
-                    minmax3.Run(ticker);
-                    minmax4.Run(ticker);
-                    minmax5.Run(ticker);
-                    minmax6.Run(ticker);
-                }
-                Func<BankTicker, double> performanceFnTotal = (t) => (performanceFn1(t).DoubleReduce(minmax1.Max, minmax1.Min) * 100) +
-                                                                     (performanceFn2(t).DoubleReduce(minmax2.Max, minmax2.Min) * 40) +
-                                                                     (performanceFn3(t).DoubleReduce(minmax3.Max, minmax3.Min) * 80) +
-                                                                     (performanceFn4(t).DoubleReduce(minmax4.Max, minmax4.Min) * 10) +
-                                                                     (performanceFn5(t).DoubleReduce(minmax5.Max, minmax5.Min) * 5) +
-                                                                     ((1 - performanceRFn1(t).DoubleReduce(minmax6.Max, minmax6.Min)) * 20);
-                var minmaxTotal = new MinMaxStore<BankTicker>(performanceFnTotal);
-                foreach (var ticker in tickers)
-                {
-                    minmaxTotal.Run(ticker);
-                }
-                foreach (var ticker in tickers)
-                {
-                    ticker.LastCalculatedPerformance = now;
-                    ticker.LastCalculatedPerformanceMillis = nowMillis;
-                    ticker.PerformanceVector = performanceFnTotal(ticker).DoubleReduce(minmaxTotal.Max, minmaxTotal.Min) * 100;
-                    stocksContext.TickerBank.Update(ticker);
+                    tickers[i].LastCalculatedPerformance = now;
+                    tickers[i].LastCalculatedPerformanceMillis = nowMillis;
+                    tickers[i].PerformanceVector = scores[i];
+                    stocksContext.TickerBank.Update(tickers[i]);
                 }
                 await stocksContext.SaveChangesAsync(_appCancellation.Token);
             }

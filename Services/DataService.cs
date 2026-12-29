@@ -307,7 +307,7 @@ namespace NumbersGoUp.Services
             }
             await stocksContext.SaveChangesAsync(_appCancellation.Token);
         }
-        private (double curVolatility, double volatilitySMA) VolatilitySMA(HistoryBar[] barsDesc, Func<HistoryBar, double> barFn)
+        internal static (double curVolatility, double volatilitySMA) VolatilitySMA(HistoryBar[] barsDesc, Func<HistoryBar, double> barFn)
         {
             double volatilityMultiplier = Math.Sqrt(252);
             int size = barsDesc.Length / 2;

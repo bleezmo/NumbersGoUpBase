@@ -3,6 +3,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using NumbersGoUp.Models;
 using NumbersGoUp.Utils;
+using NumbersGoUpBase.Services;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -145,6 +146,25 @@ namespace NumbersGoUp.Services
                 _logger.LogError(ex, $"Error retrieving metrics for {symbol}");
             }
             return null;
+        }
+        /// <summary>
+        /// The stock's log gap (<see cref="LogGapBuys"/>) on the day of this metric; null when it can't be worked out.
+        /// Virtual so RebalancerService can be tested with fixed gaps.
+        /// </summary>
+        public virtual async Task<double?> GetLogGap(string symbol, long barDayMilliseconds)
+        {
+            try
+            {
+                using var stocksContext = _contextFactory.CreateDbContext();
+                var bars = await stocksContext.HistoryBars.Where(b => b.Symbol == symbol && b.BarDayMilliseconds <= barDayMilliseconds)
+                                              .OrderByDescending(b => b.BarDayMilliseconds).Take(LogGapBuys.BARS).AsNoTracking().ToArrayAsync(_appCancellation.Token);
+                return LogGapBuys.Gap(bars);
+            }
+            catch (Exception ex) when (!_appCancellation.IsCancellationRequested)
+            {
+                _logger.LogError(ex, $"Error retrieving prices for the log gap of {symbol}");
+                return null;
+            }
         }
         public double Predict(Ticker ticker, BarMetric[] barMetrics, bool buy)
         {

@@ -9,11 +9,10 @@ using System.Threading.Tasks;
 
 namespace NumbersGoUpBase.Services
 {
-    /// <summary>Settings for selling low-ranked holdings, from the OffListSelling configuration section. Off unless OffListSelling:Enabled is true.</summary>
+    /// <summary>Settings for selling low-ranked holdings, from the OffListSelling configuration section.</summary>
     public class OffListSellingSettings
     {
         public const string SECTION = "OffListSelling";
-        public bool Enabled { get; init; }
         /// <summary>Only holdings off the selected list and ranked past this by score, among all tickers, are pushed to sell.</summary>
         public int PastRank { get; init; } = 100;
         /// <summary>Added to the sell signal (0 to 1) for each market day in a row.</summary>
@@ -32,7 +31,6 @@ namespace NumbersGoUpBase.Services
             // A missing, unreadable or non-positive value falls back to the default, so a typo can't sell everything at once.
             return new OffListSellingSettings
             {
-                Enabled = bool.TryParse(section[nameof(Enabled)], out var enabled) && enabled,
                 PastRank = int.TryParse(section[nameof(PastRank)], NumberStyles.Integer, CultureInfo.InvariantCulture, out var rank) && rank > 0 ? rank : defaults.PastRank,
                 DailyIncrease = double.TryParse(section[nameof(DailyIncrease)], NumberStyles.Float, CultureInfo.InvariantCulture, out var increase) && increase > 0 && increase <= 1 ? increase : defaults.DailyIncrease,
                 SellOutBelow = double.TryParse(section[nameof(SellOutBelow)], NumberStyles.Float, CultureInfo.InvariantCulture, out var below) && below >= 0 && below <= MAX_SELL_OUT_BELOW ? below : defaults.SellOutBelow,
@@ -57,7 +55,7 @@ namespace NumbersGoUpBase.Services
     /// </summary>
     public static class OffListSelling
     {
-        /// <summary>After a gap this long (the rule was off, or the app didn't run) a count starts over.</summary>
+        /// <summary>After a gap this long (the app didn't run) a count starts over.</summary>
         public const int MAX_GAP_DAYS = 10;
 
         /// <summary>
